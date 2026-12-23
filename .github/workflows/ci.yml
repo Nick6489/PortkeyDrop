@@ -135,7 +135,7 @@ jobs:
     - name: Install system libraries
       run: |
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends libasound2-dev libdbus-1-dev pkg-config
+        sudo apt-get install -y --no-install-recommends libasound2-dev libdbus-1-dev pkg-config dbus-daemon gnome-keyring
 
     # Deliberately not the whole workspace: the UI crate pulls wxdragon-sys,
     # which downloads and builds wxWidgets from source with CMake. The crates
@@ -145,7 +145,14 @@ jobs:
       run: cargo clippy -p portkeydrop-core --all-targets
 
     - name: Test
-      run: cargo test -p portkeydrop-core
+      # Keyring 4 connects to Secret Service when constructing an entry.
+      # Give the headless runner its own disposable desktop session.
+      run: |
+        export XDG_RUNTIME_DIR="$(mktemp -d)"
+        dbus-run-session -- bash -ec '
+          printf "%s" "ci-only" | gnome-keyring-daemon --unlock --components=secrets
+          cargo test -p portkeydrop-core
+        '
 
   app:
     name: App (Windows)
