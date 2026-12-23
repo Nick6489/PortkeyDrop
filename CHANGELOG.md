@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## [0.7.0] - 2026-12-23
+
 ### Changed
 - Windows and macOS users can update to 0.7.0. Linux packages remain paused while compatibility is checked. If an older Linux client offers a Windows or macOS file, skip the update.
 - The transfer queue and activity log now sit below the two file panes. Ctrl+Shift+T focuses the queue. Press Space to hear the selected transfer's latest progress. Quick Connect opens in a dialog.
@@ -13,7 +15,6 @@ All notable changes to this project will be documented in this file.
 - Portkey Drop is now a native application written in Rust rather than Python. The Windows download is about a fifth of the size it was (7 MB portable, down from 36 MB) and starts without unpacking a bundled interpreter first. Everything it did before it still does: SFTP, FTP, FTPS, and WebDAV, the same keyboard shortcuts, the same sound packs, and the same saved sites and passwords, which are read from where the previous version left them.
 - macOS builds now ship as a disk image containing a universal app bundle, so one download works on both Intel and Apple silicon Macs, and updating no longer leaves you to finish the job in Finder.
 
-- Linux downloads are paused for this release. The build links a system library from an older distribution and will not start on current ones, and the AppImage does not carry its own copy of the desktop toolkit. Windows and macOS are unaffected.
 
 - Settings, sites, and known hosts now live where each system keeps application configuration -- `%APPDATA%\PortkeyDrop` on Windows, `Application Support` on macOS, `~/.config/portkeydrop` on Linux -- rather than a folder in your home directory. Everything is copied across the first time you start, and the old folder is left where it is, so an older version still works. Portable installs are unchanged and keep their data beside the program.
 

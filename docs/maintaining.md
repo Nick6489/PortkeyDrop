@@ -53,11 +53,13 @@ Nightlies have `nightly-YYYYMMDD` tags and are GitHub prereleases. The build
 embeds that date so the updater can distinguish nightlies sharing a version.
 Release notes come from `CHANGELOG.md`, and assets include a checksum file.
 
-Windows produces an installer and portable ZIP; macOS produces a DMG. Linux
+A manual nightly from the stable tag’s commit uses the same release notes.
+
+Publication requires the Windows installer, Windows portable ZIP and macOS DMG.
+The workflow verifies SHA-256 checksums for all staged downloads. Linux
 builds remain enabled, but uploads require the repository variable
 `PUBLISH_LINUX=true`. Leave it unset until compatibility is verified on supported
-distributions. Release publication can proceed after only one platform succeeds:
-inspect individual jobs and attached downloads, not just the release's existence.
+distributions. Inspect individual jobs and attached downloads after publication.
 
 ## Stable releases and workflow promotion
 
