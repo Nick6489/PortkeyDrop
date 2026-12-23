@@ -4,12 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
-## [0.7.0] - 2026-12-23
-
 ### Changed
 - Windows and macOS users can update to 0.7.0. Linux packages remain paused while compatibility is checked. If an older Linux client offers a Windows or macOS file, skip the update.
 - The transfer queue and activity log now sit below the two file panes. Ctrl+Shift+T focuses the queue. Press Space to hear the selected transfer's latest progress. Quick Connect opens in a dialog.
-- Linux builds now use Ubuntu 24.04 as their baseline so modern speech dependencies can be built. Linux downloads remain paused while packaging is verified.
 - Updated the speech engine to Prismer 0.1.7 and its newer Prism, bringing upstream speech fixes to every platform. Prism is built into the application, so Windows portable copies do not need a separate Prism DLL.
 - Speech no longer starts through a system voice just because no screen reader is running. On launch, if no screen reader is there, Portkey Drop asks whether to turn spoken progress messages on. That question is not spoken, No is the default, and the answer is saved. Settings, on the Speech page, can turn speech off entirely, limit it to a screen reader, or allow a voice when no screen reader is running. On Windows, speech rate and volume can be changed only when the voice in use accepts them, such as SAPI or OneCore. A screen reader keeps its own.
 
@@ -33,6 +30,7 @@ All notable changes to this project will be documented in this file.
 - A "Waiting to connect" cue now loops while an SFTP connection is held up waiting for your SSH agent to approve the key. Agents such as Bitwarden show that approval in a box that can open behind the Portkey Drop window with nothing to say it is there; the sound fills that gap and stops the moment the connection succeeds or fails. Give it a sound by adding a `connect_waiting` entry to a sound pack, and mute it in Settings like any other cue.
 
 ### Fixed
+- Portkey Drop opens normally when the 0.6.0 updater restarts it after an upgrade.
 - Quitting releases the window and keyboard focus immediately while the exit sound finishes in the background.
 - In the FlashFXP profile, Ctrl+Q adds selected items to the queue and Ctrl+Z starts the queue. Ctrl+T still transfers immediately. On macOS, use the physical Control key for queue commands. Command+Q always quits.
 - Single immediate transfers play the start sound and skip the queued sound. Batches still play the queued sound when more than one transfer is added.

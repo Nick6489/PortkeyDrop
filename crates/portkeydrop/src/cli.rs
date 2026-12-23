@@ -41,6 +41,9 @@ where
     for argument in arguments {
         let argument = argument.as_ref();
         match argument {
+            // The 0.6.0 updater supplies this marker when relaunching the
+            // replacement executable. It needs no special startup mode.
+            "--updated" => {}
             "--debug" | "-d" => options.debug = true,
             "--version" | "-V" => options.show_version = true,
             "--help" | "-h" | "-?" => options.show_help = true,
@@ -64,6 +67,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_update_restart_launches_the_gui() {
+        assert_eq!(parse(["--updated"]), Options::default());
+        assert!(parse(["--updated", "--debug"]).debug);
+    }
 
     #[test]
     fn no_arguments_yields_the_defaults() {
