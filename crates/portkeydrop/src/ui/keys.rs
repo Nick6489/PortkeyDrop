@@ -14,6 +14,8 @@ pub const TAB: i32 = 9;
 pub const RETURN: i32 = 13;
 /// Escape.
 pub const ESCAPE: i32 = 27;
+/// Insert.
+pub const INSERT: i32 = 322;
 /// Space.
 pub const SPACE: i32 = 32;
 /// Delete.
@@ -86,12 +88,39 @@ pub fn is_enter(code: i32) -> bool {
 /// or they would fire inside the path bar — and Command+Up in a text field
 /// is "go to the start of the document".
 pub fn list_command(code: i32, mods: KeyMods) -> Option<ListCommand> {
-    match (code, mods.alt, mods.cmd) {
-        (DELETE, false, false) => Some(ListCommand::Delete),
-        (F2, false, false) => Some(ListCommand::Rename),
-        (BACK, false, false) => Some(ListCommand::Parent),
-        (LEFT, true, false) | (UP, true, false) => Some(ListCommand::Parent),
-        (UP, false, true) | (OPEN_BRACKET, false, true) => Some(ListCommand::Parent),
+    configured_list_command(&Keyboard::default(), code, mods, false)
+}
+
+use portkeydrop_core::shortcuts::{Action, Keyboard, Scope, SHORTCUTS};
+
+pub fn configured_list_command(
+    map: &Keyboard,
+    code: i32,
+    mods: KeyMods,
+    shift: bool,
+) -> Option<ListCommand> {
+    let entry = SHORTCUTS
+        .iter()
+        .filter(|entry| entry.scope == Scope::List)
+        .find(|entry| {
+            map.chord(entry.action).is_some_and(|chord| {
+                (code == INSERT
+                    && chord.key == "Insert"
+                    && chord.ctrl == mods.cmd
+                    && chord.alt == mods.alt
+                    && chord.shift == shift)
+                    || chord.matches(code, mods.cmd, mods.alt, shift)
+            })
+        })?;
+    match entry.action {
+        Action::Delete => Some(ListCommand::Delete),
+        Action::Rename | Action::RenameFlash => Some(ListCommand::Rename),
+        Action::Parent
+        | Action::ParentLeft
+        | Action::ParentUp
+        | Action::ParentCmdUp
+        | Action::ParentBracket
+        | Action::ParentFlash => Some(ListCommand::Parent),
         _ => None,
     }
 }
@@ -176,6 +205,30 @@ mod tests {
         assert_eq!(classify(F2), "rename");
         assert_eq!(classify(BACK), "parent");
         assert_eq!(classify(SPACE), "other");
+    }
+
+    #[test]
+    fn active_profile_routes_list_keys_and_honors_modifiers() {
+        use portkeydrop_core::shortcuts::{KeyChord, Profile};
+        let mut map = Keyboard::default();
+        map.profile = Profile::FlashFxp;
+        assert_eq!(
+            configured_list_command(&map, 78, cmd(), false),
+            Some(ListCommand::Rename)
+        );
+        assert_eq!(
+            configured_list_command(&map, 72, cmd(), false),
+            Some(ListCommand::Parent)
+        );
+        map.set(Action::Rename, None);
+        assert_eq!(configured_list_command(&map, F2, none(), false), None);
+        map.set(Action::Delete, KeyChord::parse("Shift+F5"));
+        assert_eq!(configured_list_command(&map, DELETE, none(), false), None);
+        assert_eq!(configured_list_command(&map, F5, none(), false), None);
+        assert_eq!(
+            configured_list_command(&map, F5, none(), true),
+            Some(ListCommand::Delete)
+        );
     }
 
     fn none() -> KeyMods {

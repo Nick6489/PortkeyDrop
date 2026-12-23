@@ -1,15 +1,10 @@
-//! The main window: quick connect bar, dual file panes, activity log.
-//!
-//! Layout is driven by keyboard and screen reader use rather than by looks.
-//! The three panes sit left to right in tab order (local, remote, activity
-//! log), every control carries an explicit accessible name, and every action
-//! reachable from a menu is also reachable from a key.
+//! Dual file panes above a persistent transfer queue and activity log.
 //!
 //! Network work never runs on the UI thread. Workers post [`AppEvent`]s and a
 //! timer drains them, which is what keeps the window responsive during a slow
 //! listing or a large transfer.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -48,10 +43,16 @@ pub struct MainFrame {
     pub frame: Frame,
     pub(super) local: Rc<FilePane>,
     pub(super) remote: Rc<FilePane>,
+    last_file_side: Rc<Cell<Side>>,
     pub(super) activity_log: TextCtrl,
     pub(super) status_bar: StatusBar,
-    pub(super) quick_connect: Rc<QuickConnectBar>,
+    disconnect_button: Button,
+    quick_connect: Rc<RefCell<Option<ConnectionInfo>>>,
     pub(super) activity_panel: Panel,
+    lower: Panel,
+    pub(super) queue: Rc<super::transfer_queue::QueuePane>,
+    speed: Rc<RefCell<super::speed::Speed>>,
+    displayed_active: Rc<Cell<usize>>,
     pub(super) state: Rc<RefCell<AppState>>,
     pub(super) sender: EventSender,
     pub(super) receiver: Rc<EventReceiver>,
@@ -66,18 +67,6 @@ pub struct MainFrame {
     /// The update download in flight, if there is one.
     pub(super) download: Rc<RefCell<Option<Download>>>,
     connection_attempts: Rc<RefCell<super::connection::ConnectionAttempts>>,
-}
-
-/// The quick connect bar's fields.
-pub(super) struct QuickConnectBar {
-    pub(super) panel: Panel,
-    pub(super) protocol: Choice,
-    pub(super) host: TextCtrl,
-    pub(super) port: TextCtrl,
-    pub(super) username: TextCtrl,
-    pub(super) password: TextCtrl,
-    pub(super) explicit_ssl: CheckBox,
-    pub(super) connect: Button,
 }
 
 impl MainFrame {
@@ -104,13 +93,27 @@ impl MainFrame {
         let root = Panel::builder(&frame).build();
         let root_sizer = BoxSizer::builder(Orientation::Vertical).build();
 
-        let quick_connect = Rc::new(QuickConnectBar::build(&root, &state.borrow()));
-        root_sizer.add(
-            &quick_connect.panel,
-            0,
-            SizerFlag::Expand | SizerFlag::All,
-            2,
-        );
+        let commands = BoxSizer::builder(Orientation::Horizontal).build();
+        let buttons = [
+            ("Quick Connect...", ids::ID_QUICK_CONNECT),
+            ("Site Manager...", ids::ID_SITE_MANAGER),
+            ("Disconnect", ids::ID_DISCONNECT),
+            ("Refresh", ids::ID_REFRESH),
+            ("Transfer", ids::ID_TRANSFER),
+            ("Queue", ids::ID_TRANSFER_QUEUE),
+        ]
+        .map(|(label, id)| {
+            let button = Button::builder(&root).with_label(label).build();
+            button.set_name(label.trim_end_matches('.'));
+            commands.add(&button, 0, SizerFlag::All, 3);
+            (button, id)
+        });
+        let disconnect_button = buttons
+            .iter()
+            .find(|(_, id)| *id == ids::ID_DISCONNECT)
+            .expect("Disconnect command")
+            .0;
+        root_sizer.add_sizer(&commands, 0, SizerFlag::Expand, 0);
 
         let panes = Panel::builder(&root).build();
         let panes_sizer = BoxSizer::builder(Orientation::Horizontal).build();
@@ -126,7 +129,10 @@ impl MainFrame {
             PaneState::new(sort_field, sort_ascending, show_hidden).with_date_style(date_style),
         ));
 
-        let activity_panel = Panel::builder(&panes).build();
+        let lower = Panel::builder(&root).build();
+        let lower_sizer = BoxSizer::builder(Orientation::Horizontal).build();
+        let queue = Rc::new(super::transfer_queue::QueuePane::new(&lower));
+        let activity_panel = Panel::builder(&lower).build();
         let activity_sizer = BoxSizer::builder(Orientation::Vertical).build();
         let activity_label = StaticText::builder(&activity_panel)
             .with_label("Activity log:")
@@ -143,14 +149,19 @@ impl MainFrame {
 
         panes_sizer.add(&local.panel, 2, SizerFlag::Expand | SizerFlag::All, 2);
         panes_sizer.add(&remote.panel, 2, SizerFlag::Expand | SizerFlag::All, 2);
-        panes_sizer.add(&activity_panel, 1, SizerFlag::Expand | SizerFlag::All, 2);
+        lower_sizer.add(&queue.panel, 1, SizerFlag::Expand | SizerFlag::All, 2);
+        lower_sizer.add(&activity_panel, 1, SizerFlag::Expand | SizerFlag::All, 2);
+        lower.set_sizer(lower_sizer, true);
         panes.set_sizer(panes_sizer, true);
 
-        root_sizer.add(&panes, 1, SizerFlag::Expand | SizerFlag::All, 2);
+        root_sizer.add(&panes, 2, SizerFlag::Expand | SizerFlag::All, 2);
+        root_sizer.add(&lower, 1, SizerFlag::Expand | SizerFlag::All, 2);
         root.set_sizer(root_sizer, true);
 
-        let status_bar = frame.create_status_bar(2, 0, ID_ANY as i32, "status");
-        status_bar.set_status_widths(&[-1, -2]);
+        let status_bar = frame.create_status_bar(3, 0, ID_ANY as i32, "status");
+        status_bar.set_status_widths(&[-3, -5, -2]);
+        let speed = super::speed::Speed::default();
+        status_bar.set_status_text(&speed.label(), 2);
 
         let timer = Rc::new(Timer::new(&frame));
 
@@ -158,10 +169,16 @@ impl MainFrame {
             frame,
             local,
             remote,
+            last_file_side: Rc::new(Cell::new(Side::Local)),
             activity_log,
             status_bar,
-            quick_connect,
+            disconnect_button,
+            quick_connect: Rc::default(),
             activity_panel,
+            lower,
+            queue,
+            speed: Rc::new(RefCell::new(speed)),
+            displayed_active: Rc::default(),
             state,
             sender,
             receiver: Rc::new(receiver),
@@ -173,10 +190,18 @@ impl MainFrame {
             connection_attempts: Rc::new(RefCell::new(Default::default())),
         };
 
+        for (button, id) in buttons {
+            let this = main_frame.clone();
+            button.on_click(move |_| this.handle_command(id));
+        }
+        main_frame.queue.bind(&main_frame);
         main_frame.build_menu();
         main_frame.bind_events();
         main_frame.start_event_pump();
         main_frame.restore_queue();
+        main_frame
+            .queue
+            .refresh(&main_frame.state.borrow().transfers.jobs());
         main_frame.refresh_local(None);
         main_frame.sync_tray_icon();
         main_frame.update_status();
@@ -218,14 +243,45 @@ impl MainFrame {
     // Construction
     // ---------------------------------------------------------------
 
+    /// Replace accelerators in place so menu state and event handlers survive.
+    pub(crate) fn refresh_keyboard(&self) {
+        let Some(bar) = self.frame.get_menu_bar() else {
+            return;
+        };
+        let map = self.state.borrow().settings.keyboard.clone();
+        for item in portkeydrop_core::shortcuts::SHORTCUTS {
+            // The system Quit item is always Command+Q on macOS.
+            if cfg!(target_os = "macos") && item.action == portkeydrop_core::shortcuts::Action::Exit
+            {
+                continue;
+            }
+            if let Some(id) = ids::menu_id(item.action) {
+                if let Some(menu) = bar.find_item(id) {
+                    let label = menu.get_label();
+                    let base = label.split('\t').next().unwrap_or_default();
+                    wx_utils::set_menu_item_label(&bar, id, base, &map.accelerator(item.action));
+                }
+            }
+        }
+    }
+
     fn build_menu(&self) {
+        let map = self.state.borrow().settings.keyboard.clone();
         let mut menu_bar = MenuBar::builder();
 
         let file_menu = Menu::builder()
-            .append_item(ids::ID_SETTINGS, "Se&ttings...", "Application settings")
+            .append_item(
+                ids::ID_SETTINGS,
+                &ids::labelled(&map, "Se&ttings...", ids::ID_SETTINGS),
+                "Application settings",
+            )
             .append_item(ids::ID_SOUNDPACKS, "Sound &Packs...", "Manage sound packs")
             .append_separator()
-            .append_item(ID_EXIT, "E&xit\tCtrl+Q", "Exit Portkey Drop")
+            .append_item(
+                ID_EXIT,
+                &ids::labelled(&map, "E&xit", ID_EXIT),
+                "Exit Portkey Drop",
+            )
             .build();
         menu_bar = menu_bar.append(file_menu, "&File");
 
@@ -233,31 +289,23 @@ impl MainFrame {
         // accelerators: a frame-wide accelerator would hijack those keys inside
         // every text field in the window.
         let edit_menu = Menu::builder()
-            .append_item(
-                ids::ID_DELETE,
-                "De&lete",
-                "Delete the selection (Delete in a file pane)",
-            )
-            .append_item(
-                ids::ID_RENAME,
-                "&Rename",
-                "Rename the selection (F2 in a file pane)",
-            )
+            .append_item(ids::ID_DELETE, "De&lete", "Delete the selection")
+            .append_item(ids::ID_RENAME, "&Rename", "Rename the selection")
             .append_item(
                 ids::ID_MKDIR,
-                &ids::labelled("Ne&w Directory...", ids::ID_MKDIR),
+                &ids::labelled(&map, "Ne&w Directory...", ids::ID_MKDIR),
                 "Create a directory",
             )
             .append_separator()
             .append_item(
                 ids::ID_PASTE,
-                &ids::labelled("&Paste", ids::ID_PASTE),
+                &ids::labelled(&map, "&Paste", ids::ID_PASTE),
                 "Paste files from the clipboard into the focused pane",
             )
             .append_separator()
             .append_item(
                 ids::ID_PROPERTIES,
-                &ids::labelled("Propert&ies...", ids::ID_PROPERTIES),
+                &ids::labelled(&map, "Propert&ies...", ids::ID_PROPERTIES),
                 "Show file properties",
             )
             .build();
@@ -277,18 +325,18 @@ impl MainFrame {
         let view_menu = Menu::builder()
             .append_item(
                 ids::ID_REFRESH,
-                &ids::labelled("&Refresh", ids::ID_REFRESH),
+                &ids::labelled(&map, "&Refresh", ids::ID_REFRESH),
                 "Refresh the active pane",
             )
             .append_item(
                 ids::ID_HOME_DIR,
-                &ids::labelled("&Home Directory", ids::ID_HOME_DIR),
+                &ids::labelled(&map, "&Home Directory", ids::ID_HOME_DIR),
                 "Go to the home directory",
             )
             .append_item(
                 ids::ID_PARENT_DIR,
                 "&Parent Directory",
-                "Go to the parent directory (Backspace, Alt+Left, Alt+Up, or Ctrl+Up in a file pane)",
+                "Go to the parent directory",
             )
             .append_check_item(
                 ids::ID_SHOW_HIDDEN,
@@ -301,14 +349,18 @@ impl MainFrame {
         view_menu.append_separator();
         view_menu.append(
             ids::ID_FILTER,
-            &ids::labelled("&Filter...", ids::ID_FILTER),
+            &ids::labelled(&map, "&Filter...", ids::ID_FILTER),
             "Filter the file list",
             ItemKind::Normal,
         );
         view_menu.append_separator();
         view_menu.append(
             ids::ID_TOGGLE_ACTIVITY_LOG,
-            "Hide &Activity Log",
+            if *self.log_visible.borrow() {
+                "Hide &Activity Log"
+            } else {
+                "Show &Activity Log"
+            },
             "Show or hide the activity log",
             ItemKind::Normal,
         );
@@ -318,31 +370,36 @@ impl MainFrame {
         // discoverable by browsing rather than only by reading the help.
         let go_menu = Menu::builder()
             .append_item(
+                ids::ID_OTHER_PANE,
+                &ids::labelled(&map, "&Other File Pane", ids::ID_OTHER_PANE),
+                "Switch between local and remote files",
+            )
+            .append_item(
                 ids::ID_SWITCH_PANE_FOCUS,
-                &ids::labelled("&Next Pane", ids::ID_SWITCH_PANE_FOCUS),
-                "Cycle between the local, remote, and activity log panes",
+                &ids::labelled(&map, "&Next Pane", ids::ID_SWITCH_PANE_FOCUS),
+                "Cycle through local files, remote files, the queue and the activity log",
             )
             .append_separator()
             .append_item(
                 ids::ID_FOCUS_LOCAL_PANE,
-                &ids::labelled("&Local Files", ids::ID_FOCUS_LOCAL_PANE),
+                &ids::labelled(&map, "&Local Files", ids::ID_FOCUS_LOCAL_PANE),
                 "Focus the local files list",
             )
             .append_item(
                 ids::ID_FOCUS_REMOTE_PANE,
-                &ids::labelled("&Remote Files", ids::ID_FOCUS_REMOTE_PANE),
+                &ids::labelled(&map, "&Remote Files", ids::ID_FOCUS_REMOTE_PANE),
                 "Focus the remote files list",
             )
             .append_item(
                 ids::ID_FOCUS_ACTIVITY_LOG,
-                &ids::labelled("&Activity Log", ids::ID_FOCUS_ACTIVITY_LOG),
+                &ids::labelled(&map, "&Activity Log", ids::ID_FOCUS_ACTIVITY_LOG),
                 "Focus the activity log",
             )
             .append_separator()
             .append_item(
                 ids::ID_FOCUS_ADDRESS_BAR,
-                &ids::labelled("&Path Bar", ids::ID_FOCUS_ADDRESS_BAR),
-                "Focus the path bar, or the quick connect bar when disconnected",
+                &ids::labelled(&map, "&Path Bar", ids::ID_FOCUS_ADDRESS_BAR),
+                "Focus the path bar, or Quick Connect when disconnected",
             )
             .build();
         view_menu.append_separator();
@@ -364,20 +421,30 @@ impl MainFrame {
         let transfer_menu = Menu::builder()
             .append_item(
                 ids::ID_TRANSFER,
-                &ids::labelled("&Transfer", ids::ID_TRANSFER),
+                &ids::labelled(&map, "&Transfer", ids::ID_TRANSFER),
                 "Upload or download, depending on the focused pane",
             )
             .append_item(
                 ids::ID_UPLOAD,
-                &ids::labelled("&Upload", ids::ID_UPLOAD),
+                &ids::labelled(&map, "&Upload", ids::ID_UPLOAD),
                 "Upload the selected local items",
             )
             .append_item(
                 ids::ID_DOWNLOAD,
-                &ids::labelled("&Download", ids::ID_DOWNLOAD),
+                &ids::labelled(&map, "&Download", ids::ID_DOWNLOAD),
                 "Download the selected remote items",
             )
             .append_separator()
+            .append_item(
+                ids::ID_QUEUE_SELECTED,
+                &ids::labelled(&map, "&Add to Queue", ids::ID_QUEUE_SELECTED),
+                "Hold selected items for later transfer",
+            )
+            .append_item(
+                ids::ID_START_QUEUE,
+                &ids::labelled(&map, "Start Queued Trans&fers", ids::ID_START_QUEUE),
+                "Start all items queued for this connection",
+            )
             .append_item(
                 ids::ID_RETRY_LAST_FAILED,
                 "&Retry Last Failed Transfer",
@@ -386,8 +453,13 @@ impl MainFrame {
             .append_separator()
             .append_item(
                 ids::ID_TRANSFER_QUEUE,
-                &ids::labelled("Transfer &Queue...", ids::ID_TRANSFER_QUEUE),
-                "Show the transfer queue",
+                &ids::labelled(&map, "Transfer &Queue", ids::ID_TRANSFER_QUEUE),
+                "Focus the transfer queue",
+            )
+            .append_item(
+                ids::ID_REPORT_SPEED,
+                &ids::labelled(&map, "Report Transfer &Speed", ids::ID_REPORT_SPEED),
+                "Read the combined upload and download speed",
             )
             .build();
         transfer_menu.enable_item(ids::ID_RETRY_LAST_FAILED, false);
@@ -396,23 +468,23 @@ impl MainFrame {
         let sites_menu = Menu::builder()
             .append_item(
                 ids::ID_QUICK_CONNECT,
-                &ids::labelled("&Quick Connect", ids::ID_QUICK_CONNECT),
-                "Focus the quick connect bar",
+                &ids::labelled(&map, "&Quick Connect", ids::ID_QUICK_CONNECT),
+                "Open Quick Connect",
             )
             .append_item(
                 ids::ID_CONNECT_FROM_BAR,
-                &ids::labelled("&Connect", ids::ID_CONNECT_FROM_BAR),
-                "Connect using the quick connect bar",
+                &ids::labelled(&map, "&Connect", ids::ID_CONNECT_FROM_BAR),
+                "Connect using Quick Connect",
             )
             .append_item(
                 ids::ID_DISCONNECT,
-                "&Disconnect",
+                &ids::labelled(&map, "&Disconnect", ids::ID_DISCONNECT),
                 "Disconnect from the server",
             )
             .append_separator()
             .append_item(
                 ids::ID_SITE_MANAGER,
-                &ids::labelled("&Site Manager...", ids::ID_SITE_MANAGER),
+                &ids::labelled(&map, "&Site Manager...", ids::ID_SITE_MANAGER),
                 "Manage saved sites",
             )
             .append_item(
@@ -457,7 +529,19 @@ impl MainFrame {
 
     fn bind_events(&self) {
         self.bind_menu_commands();
-        self.bind_quick_connect();
+        let this = self.clone();
+        self.queue.list.on_key_down(move |event| {
+            if matches!(event,WindowEventData::Keyboard(key) if key.get_key_code()==Some(keys::ESCAPE)) {
+                this.pane(this.active_side()).focus();
+                true
+            } else {false}
+        });
+        let this = self.clone();
+        self.activity_log.on_key_down(move |event| {
+            if matches!(&event,WindowEventData::Keyboard(key) if key.get_key_code()==Some(keys::ESCAPE)) {
+                this.pane(this.active_side()).focus();
+            } else {event.skip(true);}
+        });
         self.bind_pane(Side::Local);
         self.bind_pane(Side::Remote);
         self.bind_context_menu();
@@ -501,13 +585,19 @@ impl MainFrame {
             ids::ID_TOGGLE_ACTIVITY_LOG => self.toggle_activity_log(),
 
             ids::ID_TRANSFER => self.transfer_selection(),
+            ids::ID_QUEUE_SELECTED => self.queue_selection(),
+            ids::ID_START_QUEUE => self.start_queue(),
             ids::ID_UPLOAD => self.upload_selection(),
             ids::ID_DOWNLOAD => self.download_selection(),
-            ids::ID_TRANSFER_QUEUE | ids::ID_TRAY_QUEUE => self.show_transfer_queue(),
+            ids::ID_REPORT_SPEED => {
+                let label = self.speed.borrow().label();
+                self.announce(&label);
+            }
+            ids::ID_TRANSFER_QUEUE | ids::ID_TRAY_QUEUE => self.queue.list.set_focus(),
             ids::ID_RETRY_LAST_FAILED => self.retry_last_failed(),
 
             ids::ID_QUICK_CONNECT => self.focus_quick_connect(),
-            ids::ID_CONNECT | ids::ID_CONNECT_FROM_BAR => self.connect_from_bar(),
+            ids::ID_CONNECT | ids::ID_CONNECT_FROM_BAR => self.connect_last(),
             ids::ID_DISCONNECT => self.disconnect(),
             ids::ID_SITE_MANAGER => self.show_site_manager(),
             ids::ID_SAVE_CONNECTION => self.save_current_connection(),
@@ -517,53 +607,41 @@ impl MainFrame {
             ids::ID_KEYBOARD_SHORTCUTS => self.show_shortcuts(),
             ID_ABOUT => self.show_about(),
 
+            ids::ID_OTHER_PANE => match self.active_side() {
+                Side::Local => self.remote.focus(),
+                Side::Remote => self.local.focus(),
+            },
             ids::ID_SWITCH_PANE_FOCUS => self.cycle_pane_focus(),
             ids::ID_FOCUS_LOCAL_PANE => self.local.focus(),
             ids::ID_FOCUS_REMOTE_PANE => self.remote.focus(),
-            ids::ID_FOCUS_ACTIVITY_LOG => self.activity_log.set_focus(),
+            ids::ID_FOCUS_ACTIVITY_LOG => {
+                if !*self.log_visible.borrow() {
+                    self.toggle_activity_log();
+                }
+                self.activity_log.set_focus();
+            }
             ids::ID_FOCUS_ADDRESS_BAR => self.focus_address_bar(),
             ids::ID_TRAY_SHOW => self.show_window(),
             _ => {}
         }
     }
 
-    fn bind_quick_connect(&self) {
-        let bar = Rc::clone(&self.quick_connect);
-        let this = self.clone();
-        bar.connect.on_click(move |_| this.connect_from_bar());
-
-        // Enter in any field submits, which is the muscle memory for a form.
-        for field in [&bar.host, &bar.port, &bar.username, &bar.password] {
-            let this = self.clone();
-            field.on_text_enter(move |_| this.connect_from_bar());
-        }
-
-        // Escape dismisses the bar and puts focus back where it was, so a user
-        // who opened it by mistake is not stranded in it.
-        for field in [&bar.host, &bar.port, &bar.username, &bar.password] {
-            let this = self.clone();
-            field.on_key_down(move |event| {
-                let code = match &event {
-                    WindowEventData::Keyboard(key) => key.get_key_code(),
-                    _ => None,
-                };
-                if code == Some(keys::ESCAPE) {
-                    this.dismiss_quick_connect();
-                } else {
-                    event.skip(true);
-                }
-            });
-        }
-
-        let this = self.clone();
-        let bar_for_protocol = Rc::clone(&self.quick_connect);
-        bar.protocol.on_selection_changed(move |_| {
-            this.on_protocol_changed(&bar_for_protocol);
-        });
-    }
-
     fn bind_pane(&self, side: Side) {
         let pane = self.pane(side);
+
+        // Track keyboard focus, not row focus: a background list refresh can
+        // restore a focused row even while the user is in the opposite pane.
+        let remember_side = || {
+            let last = Rc::clone(&self.last_file_side);
+            move |event: wxdragon::event::Event| {
+                last.set(side);
+                event.skip(true);
+            }
+        };
+        pane.list
+            .bind_internal(EventType::SET_FOCUS, remember_side());
+        pane.path_bar
+            .bind_internal(EventType::SET_FOCUS, remember_side());
 
         // Enter opens a directory or transfers a file.
         let this = self.clone();
@@ -612,10 +690,14 @@ impl MainFrame {
     /// has, so it is the one that matters most.
     fn bind_context_menu(&self) {
         let this = self.clone();
-        self.frame.on_context_menu(move |_| {
+        self.frame.on_context_menu(move |event| {
             if let Some(side) = this.focused_side() {
-                this.show_pane_context_menu(side);
+                if this.pane(side).list.has_focus() {
+                    this.show_pane_context_menu(side);
+                    return;
+                }
             }
+            event.skip(true);
         });
     }
 
@@ -649,7 +731,13 @@ impl MainFrame {
     /// Start the timer that drains background events onto the UI thread.
     fn start_event_pump(&self) {
         let this = self.clone();
+        let transfers = Arc::clone(&self.state.borrow().transfers);
         self.timer.on_tick(move |_| {
+            let mut speed = this.speed.borrow_mut();
+            if speed.update(std::time::Instant::now(), transfers.payload_bytes()) {
+                this.status_bar.set_status_text(&speed.label(), 2);
+            }
+            drop(speed);
             for event in events::drain(&this.receiver) {
                 this.handle_event(event);
                 // An event can start the shutdown; the rest of the batch would
@@ -692,7 +780,6 @@ impl MainFrame {
                 }
                 self.announce(&format!("Connected to {host}"));
                 self.update_status();
-                self.hide_quick_connect();
                 self.refresh_remote(&cwd);
             }
             AppEvent::ConnectAwaitingAgent { attempt } => {
@@ -717,7 +804,7 @@ impl MainFrame {
                 self.announce("Connection failed");
                 self.update_status();
                 prompts::error(&self.frame, "Connection failed", &message);
-                self.focus_quick_connect();
+                self.pane(self.active_side()).focus();
             }
             AppEvent::RemoteListed { path, files } => {
                 let total = files.len();
@@ -787,10 +874,19 @@ impl MainFrame {
 
     fn on_transfers_changed(&self) {
         let jobs = self.state.borrow().transfers.jobs();
+        // Start and completion can arrive in the same coalesced update.
+        if self.state.borrow().transfers.take_started() {
+            self.state.borrow().play_sound("transfer_started");
+        }
+        self.queue.refresh(&jobs);
         for job in &jobs {
             self.announce_job(job);
         }
-        self.update_status();
+        // Byte progress changes only the queue and the sampled speed.
+        // Avoid rewriting the title, tray and spoken status for every chunk.
+        if self.state.borrow().transfers.active_count() != self.displayed_active.get() {
+            self.update_status();
+        }
     }
 
     /// Announce a job's progress or its outcome, each at most once.
@@ -802,7 +898,7 @@ impl MainFrame {
             state.settings.display.progress_interval,
             &state.settings.speech.verbosity,
         );
-        let previous = state.announced_progress.get(&job.id).copied();
+        let previous = state.announced_progress.get(&job.id).copied().flatten();
 
         match job.status {
             Status::InProgress
@@ -810,18 +906,18 @@ impl MainFrame {
             {
                 state
                     .announced_progress
-                    .insert(job.id.clone(), job.progress);
+                    .insert(job.id.clone(), Some(job.progress));
                 let message = format::transfer_progress_announcement(job);
                 drop(state);
                 self.announce_only(&message);
             }
             status if status.is_finished() => {
-                // `None` marks a job already announced as finished, so the
-                // outcome is not repeated on every later queue change.
-                if previous.is_none() && !state.announced_progress.contains_key(&job.id) {
+                // A short job can finish between timer ticks, before we
+                // observe any in-progress event.
+                if state.announced_progress.get(&job.id) == Some(&None) {
                     return;
                 }
-                state.announced_progress.remove(&job.id);
+                state.announced_progress.insert(job.id.clone(), None);
                 let sound = match status {
                     Status::Complete => "transfer_complete",
                     Status::Failed => "transfer_failed",
@@ -858,100 +954,42 @@ impl MainFrame {
     // Connection
     // ---------------------------------------------------------------
 
-    /// Move the quick connect bar onto newly saved connection defaults.
-    ///
-    /// Only the values that actually changed are applied. The bar holds
-    /// whatever the user last selected, so re-applying every default would
-    /// throw away a protocol or port they had already set up while saving an
-    /// unrelated preference.
     pub(super) fn apply_connection_defaults(
         &self,
         before: &portkeydrop_core::settings::ConnectionDefaults,
         after: &portkeydrop_core::settings::ConnectionDefaults,
     ) {
-        let bar = &self.quick_connect;
-        let mut changed = false;
-
-        if before.ftp_explicit_ssl != after.ftp_explicit_ssl {
-            bar.explicit_ssl.set_value(after.ftp_explicit_ssl);
-            changed = true;
-        }
-        if before.protocol != after.protocol {
-            if let Some(index) = protocols::SUPPORTED_PROTOCOL_VALUES
-                .iter()
-                .position(|name| *name == after.protocol)
+        if let Some(info) = self.quick_connect.borrow_mut().as_mut() {
+            if before.protocol != after.protocol
+                || before.ftp_explicit_ssl != after.ftp_explicit_ssl
             {
-                bar.protocol.set_selection(index as u32);
-                changed = true;
+                if before.protocol != after.protocol {
+                    info.protocol = after.protocol.parse().unwrap_or(Protocol::Sftp);
+                }
+                if before.ftp_explicit_ssl != after.ftp_explicit_ssl {
+                    info.ftp_explicit_ssl = after.ftp_explicit_ssl;
+                }
+                info.port = info.protocol.default_port(info.ftp_explicit_ssl);
             }
         }
-        if changed {
-            // Brings the port and the AUTH SSL checkbox back in step with
-            // whichever protocol is now selected.
-            self.on_protocol_changed(bar);
-        }
     }
 
-    fn on_protocol_changed(&self, bar: &QuickConnectBar) {
-        let Some(name) = bar.protocol.get_string_selection() else {
-            return;
-        };
-        let protocol: Protocol = name.parse().unwrap_or(Protocol::Sftp);
-        let explicit = protocol == Protocol::Ftp && bar.explicit_ssl.is_checked();
-        bar.port
-            .set_value(&protocol.default_port(explicit).to_string());
-        // The AUTH SSL option only means anything for plain FTP.
-        bar.explicit_ssl.enable(protocol == Protocol::Ftp);
-    }
-
-    /// Read the quick connect bar into connection parameters.
-    pub(super) fn connection_from_bar(&self) -> Result<ConnectionInfo, String> {
-        let bar = &self.quick_connect;
-        let host = bar.host.get_value().trim().to_string();
-        if host.is_empty() {
-            return Err("Enter a server address.".to_string());
-        }
-        let protocol: Protocol = bar
-            .protocol
-            .get_string_selection()
-            .unwrap_or_else(|| "sftp".to_string())
-            .parse()
-            .unwrap_or(Protocol::Sftp);
-
-        let port_text = bar.port.get_value().trim().to_string();
-        let port = if port_text.is_empty() {
-            0
-        } else {
-            port_text
-                .parse::<u16>()
-                .map_err(|_| "The port must be a number.".to_string())?
-        };
-
+    pub(super) fn last_connection(&self) -> Option<ConnectionInfo> {
+        let mut info = self.quick_connect.borrow().clone()?;
         let state = self.state.borrow();
-        Ok(ConnectionInfo {
-            protocol,
-            host,
-            port,
-            username: bar.username.get_value().trim().to_string(),
-            password: bar.password.get_value(),
-            key_path: String::new(),
-            timeout: state.settings.connection.timeout,
-            keepalive: state.settings.connection.keepalive,
-            passive_mode: state.settings.connection.passive_mode,
-            ftp_explicit_ssl: protocol == Protocol::Ftp && bar.explicit_ssl.is_checked(),
-            host_key_policy: HostKeyPolicy::from_setting(
-                &state.settings.connection.verify_host_keys,
-            ),
-        })
+        let defaults = &state.settings.connection;
+        info.timeout = defaults.timeout;
+        info.keepalive = defaults.keepalive;
+        info.passive_mode = defaults.passive_mode;
+        info.host_key_policy = HostKeyPolicy::from_setting(&defaults.verify_host_keys);
+        Some(info)
     }
 
-    fn connect_from_bar(&self) {
-        match self.connection_from_bar() {
-            Ok(info) => self.connect(info),
-            Err(message) => {
-                prompts::error(&self.frame, "Cannot connect", &message);
-                self.quick_connect.host.set_focus();
-            }
+    fn connect_last(&self) {
+        if let Some(info) = self.last_connection() {
+            self.connect(info)
+        } else {
+            self.focus_quick_connect()
         }
     }
 
@@ -961,11 +999,15 @@ impl MainFrame {
             self.announce("A connection attempt is already in progress");
             return;
         };
+        let mut remembered = info.clone();
+        remembered.password.clear();
+        *self.quick_connect.borrow_mut() = Some(remembered);
         {
             let mut state = self.state.borrow_mut();
             state.stop_waiting_sound();
             state.clear_client();
         }
+        self.sync_disconnect(false);
         let endpoint = info.endpoint();
         self.log(&format!("Connecting to {endpoint}..."));
         self.status_bar
@@ -1018,6 +1060,28 @@ impl MainFrame {
         });
     }
 
+    fn sync_disconnect(&self, connected: bool) {
+        let connecting = self.connection_attempts.borrow().is_pending();
+        let enabled = connected || connecting;
+        let button = self.disconnect_button;
+        let label = if connecting { "Cancel" } else { "Disconnect" };
+        if button.get_label() != label {
+            button.set_label(label);
+            button.set_name(if connecting {
+                "Cancel connection attempt"
+            } else {
+                "Disconnect"
+            });
+        }
+        if !enabled && button.has_focus() {
+            self.pane(self.active_side()).focus();
+        }
+        button.enable(enabled);
+        if let Some(menu) = self.frame.get_menu_bar() {
+            menu.enable_item(ids::ID_DISCONNECT, enabled);
+        }
+    }
+
     fn disconnect(&self) {
         let connecting = self.connection_attempts.borrow_mut().cancel();
         if !connecting && !self.state.borrow().is_connected() {
@@ -1061,9 +1125,10 @@ impl MainFrame {
         }
     }
 
-    /// The pane a command applies to, defaulting to local.
+    /// Menus and the activity log retain the last file pane as command target.
     pub(super) fn active_side(&self) -> Side {
-        self.focused_side().unwrap_or(Side::Local)
+        self.focused_side()
+            .unwrap_or_else(|| self.last_file_side.get())
     }
 
     pub(super) fn refresh_local(&self, path: Option<&Path>) {
@@ -1175,12 +1240,14 @@ impl MainFrame {
 
     fn handle_pane_key(&self, side: Side, event: &WindowEventData) {
         let command = match event {
-            WindowEventData::Keyboard(key) => keys::list_command(
+            WindowEventData::Keyboard(key) => keys::configured_list_command(
+                &self.state.borrow().settings.keyboard,
                 key.get_key_code().unwrap_or(0),
                 keys::KeyMods {
                     alt: key.alt_down(),
                     cmd: key.cmd_down(),
                 },
+                key.shift_down(),
             ),
             _ => {
                 event.skip(true);
@@ -1256,12 +1323,9 @@ impl MainFrame {
     fn cycle_pane_focus(&self) {
         match self.focused_side() {
             Some(Side::Local) => self.remote.focus(),
-            Some(Side::Remote) => {
-                if *self.log_visible.borrow() {
-                    self.activity_log.set_focus();
-                } else {
-                    self.local.focus();
-                }
+            Some(Side::Remote) => self.queue.list.set_focus(),
+            None if self.queue.list.has_focus() && *self.log_visible.borrow() => {
+                self.activity_log.set_focus()
             }
             None => self.local.focus(),
         }
@@ -1277,35 +1341,22 @@ impl MainFrame {
     }
 
     fn focus_quick_connect(&self) {
-        self.quick_connect.panel.show(true);
-        self.frame.layout();
-        self.quick_connect.host.set_focus();
-        self.announce("Quick connect");
-    }
-
-    fn hide_quick_connect(&self) {
-        // Reclaiming the space once connected keeps the panes as large as
-        // possible; Ctrl+N brings it back.
-        self.quick_connect.password.set_value("");
-        self.quick_connect.panel.show(false);
-        self.frame.layout();
-    }
-
-    /// Dismiss the quick connect bar with Escape.
-    ///
-    /// Focus has to land somewhere concrete afterwards: hiding the control that
-    /// holds focus leaves a keyboard user with nothing selected and no obvious
-    /// way back.
-    pub(super) fn dismiss_quick_connect(&self) {
-        if self.state.borrow().is_connected() {
-            self.hide_quick_connect();
-            self.announce("Quick connect hidden");
-        } else {
-            // Disconnected, the bar is the only way to connect, so it stays
-            // put and focus simply moves out of it.
-            self.announce("Quick connect");
+        let log = self.activity_log.has_focus();
+        let queue = self.queue.list.has_focus();
+        let pane = self.pane(self.active_side());
+        let path = pane.path_bar.has_focus();
+        if let Some(info) = super::quick_connect::show(self, self.last_connection()) {
+            self.connect(info);
         }
-        self.local.focus();
+        if log {
+            self.activity_log.set_focus()
+        } else if queue {
+            self.queue.list.set_focus()
+        } else if path {
+            pane.path_bar.set_focus()
+        } else {
+            pane.focus()
+        }
     }
 
     /// Show the context menu for a pane.
@@ -1314,6 +1365,7 @@ impl MainFrame {
     /// popped at the focused row rather than the pointer, which is where a
     /// keyboard user expects it.
     pub(super) fn show_pane_context_menu(&self, side: Side) {
+        let map = self.state.borrow().settings.keyboard.clone();
         let pane = self.pane(side);
         let selection = pane.selected_files();
         let has_selection = !selection.is_empty();
@@ -1327,7 +1379,7 @@ impl MainFrame {
         };
         menu.append(
             ids::ID_TRANSFER,
-            transfer_label,
+            &ids::labelled(&map, transfer_label, ids::ID_TRANSFER),
             "Transfer the selection",
             ItemKind::Normal,
         );
@@ -1342,33 +1394,39 @@ impl MainFrame {
         menu.append_separator();
         menu.append(
             ids::ID_RENAME,
-            "&Rename\tF2",
+            &wx_utils::menu_label(
+                "&Rename",
+                map.keys(portkeydrop_core::shortcuts::Action::Rename),
+            ),
             "Rename the selection",
             ItemKind::Normal,
         );
         menu.append(
             ids::ID_DELETE,
-            "De&lete\tDel",
+            &wx_utils::menu_label(
+                "De&lete",
+                map.keys(portkeydrop_core::shortcuts::Action::Delete),
+            ),
             "Delete the selection",
             ItemKind::Normal,
         );
         menu.append_separator();
         menu.append(
             ids::ID_MKDIR,
-            &ids::labelled("Ne&w Directory...", ids::ID_MKDIR),
+            &ids::labelled(&map, "Ne&w Directory...", ids::ID_MKDIR),
             "Create a directory",
             ItemKind::Normal,
         );
         menu.append(
             ids::ID_REFRESH,
-            &ids::labelled("Re&fresh", ids::ID_REFRESH),
+            &ids::labelled(&map, "Re&fresh", ids::ID_REFRESH),
             "Refresh this pane",
             ItemKind::Normal,
         );
         menu.append_separator();
         menu.append(
             ids::ID_PROPERTIES,
-            &ids::labelled("Propert&ies...", ids::ID_PROPERTIES),
+            &ids::labelled(&map, "Propert&ies...", ids::ID_PROPERTIES),
             "Show properties",
             ItemKind::Normal,
         );
@@ -1461,7 +1519,11 @@ impl MainFrame {
     fn toggle_activity_log(&self) {
         let visible = !*self.log_visible.borrow();
         *self.log_visible.borrow_mut() = visible;
+        if !visible && self.activity_log.has_focus() {
+            self.queue.list.set_focus();
+        }
         self.activity_panel.show(visible);
+        self.lower.layout();
         self.frame.layout();
         if let Some(menu_bar) = self.frame.get_menu_bar() {
             if let Some(item) = menu_bar.find_item(ids::ID_TOGGLE_ACTIVITY_LOG) {
@@ -1484,14 +1546,16 @@ impl MainFrame {
     // ---------------------------------------------------------------
 
     pub(super) fn update_status(&self) {
+        let connected = self.state.borrow().is_connected();
+        self.sync_disconnect(connected);
         let state = self.state.borrow();
-        let connected = state.is_connected();
         self.status_bar.set_status_text(
             &format::connection_status(connected, &state.connected_host),
             0,
         );
 
         let active = state.transfers.active_count();
+        self.displayed_active.set(active);
         let detail = if active > 0 {
             format!(
                 "{active} transfer{} in progress",
@@ -1561,6 +1625,24 @@ impl MainFrame {
     /// Speak a message without touching the status bar.
     pub(super) fn announce_only(&self, message: &str) {
         self.state.borrow_mut().announce(message);
+    }
+
+    pub(super) fn retry_transfer(
+        &self,
+        id: &str,
+        client: portkeydrop_core::transfer::SharedClient,
+    ) -> bool {
+        let mut state = self.state.borrow_mut();
+        if !state.transfers.retry(id, client) {
+            return false;
+        }
+        state.announced_progress.remove(id);
+        if state.last_failed_transfer.as_deref() == Some(id) {
+            state.last_failed_transfer = None;
+        }
+        drop(state);
+        self.update_retry_menu();
+        true
     }
 
     pub(super) fn update_retry_menu(&self) {
@@ -1670,8 +1752,6 @@ impl MainFrame {
 
     /// Shut down for real, bypassing minimise-to-tray.
     pub(super) fn force_exit(&self) {
-        *self.exiting.borrow_mut() = true;
-        self.connection_attempts.borrow_mut().cancel();
         self.on_close();
         self.frame.close(true);
     }
@@ -1681,8 +1761,14 @@ impl MainFrame {
     /// Shared by every route out — the File menu, the tray menu, and the
     /// window's close button — so none of them can skip a step.
     fn on_close(&self) {
-        *self.exiting.borrow_mut() = true;
+        // Explicit Quit also raises the native close event. Save and enqueue
+        // the chime only once, and release focus before any disk or audio work.
+        if self.exiting.replace(true) {
+            return;
+        }
+        self.frame.show(false);
         self.timer.stop();
+        self.connection_attempts.borrow_mut().cancel();
 
         // The icon must be destroyed, not merely hidden: on Windows it owns a
         // hidden top-level window, and while that lives wxWidgets keeps the
@@ -1695,20 +1781,11 @@ impl MainFrame {
         }
 
         let mut state = self.state.borrow_mut();
+        state.stop_waiting_sound();
+        state.play_sound("exit");
         state.save_queue();
         state.save_settings();
-        state.stop_waiting_sound();
-        if !state.exit_sound_played {
-            state.exit_sound_played = true;
-            state.play_sound("exit");
-        }
         state.clear_client();
-        drop(state);
-        // Playback is fire-and-forget, and the audio device dies with the
-        // process. Wait here so the closing chime is not cut off.
-        portkeydrop_core::soundpacks::wait_for_playback(
-            portkeydrop_core::soundpacks::EXIT_SOUND_TIMEOUT,
-        );
     }
 }
 

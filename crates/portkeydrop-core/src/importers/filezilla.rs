@@ -58,22 +58,20 @@ pub fn parse_file(path: &Path) -> Result<Vec<ImportedSite>, ImportError> {
 /// Parse `sitemanager.xml` content.
 pub fn parse_str(xml: &str) -> Result<Vec<ImportedSite>, ImportError> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut sites = Vec::new();
     let mut fields: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut pass_encoding = String::new();
     let mut current_field: Option<String> = None;
     let mut depth_in_server = 0usize;
-    let mut buffer = Vec::new();
 
     loop {
         let event = reader
-            .read_event_into(&mut buffer)
+            .read_event()
             .map_err(|err| ImportError::Format(format!("invalid FileZilla XML: {err}")))?;
         match event {
             Event::Start(element) => {
-                let name = String::from_utf8_lossy(element.name().as_ref()).into_owned();
+                let name = element.name().as_ref().to_owned();
                 if name == "Server" {
                     depth_in_server = 1;
                     fields.clear();
@@ -85,27 +83,23 @@ pub fn parse_str(xml: &str) -> Result<Vec<ImportedSite>, ImportError> {
                         pass_encoding = element
                             .attributes()
                             .flatten()
-                            .find(|attribute| attribute.key.as_ref() == b"encoding")
-                            .and_then(|attribute| String::from_utf8(attribute.value.to_vec()).ok())
+                            .find(|attribute| attribute.key.as_ref() == "encoding")
+                            .map(|attribute| attribute.value.into_owned())
                             .unwrap_or_default();
                     }
                     current_field = Some(name);
                 }
             }
-            Event::Text(text) if depth_in_server > 0 => {
+            Event::Text(_) | Event::GeneralRef(_) | Event::CData(_) => {
                 if let Some(field) = current_field.as_ref() {
-                    let value = text
-                        .unescape()
+                    crate::append_xml_text(fields.entry(field.clone()).or_default(), &event)
                         .map_err(|err| {
                             ImportError::Format(format!("invalid FileZilla XML: {err}"))
-                        })?
-                        .trim()
-                        .to_string();
-                    fields.insert(field.clone(), value);
+                        })?;
                 }
             }
             Event::End(element) => {
-                let name = String::from_utf8_lossy(element.name().as_ref()).into_owned();
+                let name = element.name().as_ref().to_owned();
                 if name == "Server" {
                     depth_in_server = 0;
                     if let Some(site) = site_from_fields(&fields, &pass_encoding) {
@@ -118,7 +112,6 @@ pub fn parse_str(xml: &str) -> Result<Vec<ImportedSite>, ImportError> {
             Event::Eof => break,
             _ => {}
         }
-        buffer.clear();
     }
     Ok(sites)
 }
@@ -318,6 +311,13 @@ mod tests {
         assert_eq!(work.username, "alice");
         assert_eq!(work.initial_dir, "/home/alice");
         assert_eq!(work.notes, "The work box");
+    }
+
+    #[test]
+    fn mixed_xml_fragments_preserve_spaces_and_literal_characters() {
+        let xml =
+            "<Server><Host>example.org</Host><Pass>a &amp; b&#33;<![CDATA[<&>]]></Pass></Server>";
+        assert_eq!(parse_str(xml).unwrap()[0].password, "a & b!<&>");
     }
 
     #[test]

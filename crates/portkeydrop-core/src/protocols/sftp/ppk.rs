@@ -8,7 +8,7 @@
 //! The MAC is always verified before the key material is used, so a corrupted
 //! or tampered file is reported rather than fed to the crypto layer.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use russh::keys::ssh_key;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -226,7 +226,7 @@ fn decode_base64(text: &str) -> Result<Vec<u8>, PpkError> {
 
 fn decode_hex(text: &str) -> Result<Vec<u8>, PpkError> {
     let text = text.trim();
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(PpkError::Malformed("hex value has an odd length".into()));
     }
     (0..text.len())
@@ -428,7 +428,7 @@ fn decrypt_private_blob(file: &PpkFile, passphrase: Option<&str>) -> Result<Vec<
         }
     };
 
-    if file.private_blob.len() % 16 != 0 {
+    if !file.private_blob.len().is_multiple_of(16) {
         return Err(PpkError::Malformed(
             "encrypted blob is not a whole number of blocks".into(),
         ));
@@ -438,18 +438,10 @@ fn decrypt_private_blob(file: &PpkFile, passphrase: Option<&str>) -> Result<Vec<
         .map_err(|err| PpkError::KeyConstruction(err.to_string()))?;
     // PuTTY pads to the block size without a padding scheme, so decrypt raw
     // blocks and let the blob reader stop at the real end of the key data.
-    use aes::cipher::{BlockDecryptMut, KeyIvInit};
-    let mut previous = keys.iv.clone();
-    for chunk in blob.chunks_mut(16) {
-        let ciphertext = chunk.to_vec();
-        let mut block = aes::cipher::generic_array::GenericArray::clone_from_slice(chunk);
-        let mut decryptor = decryptor.clone();
-        decryptor.decrypt_block_mut(&mut block);
-        for (index, byte) in block.iter().enumerate() {
-            chunk[index] = byte ^ previous[index];
-        }
-        previous = ciphertext;
-    }
+    use aes::cipher::{block_padding::NoPadding, BlockModeDecrypt, KeyIvInit};
+    decryptor
+        .decrypt_padded::<NoPadding>(&mut blob)
+        .map_err(|err| PpkError::Malformed(err.to_string()))?;
 
     verify_mac(file, &blob, &keys.mac_key)?;
     Ok(blob)
@@ -738,6 +730,34 @@ mod tests {
         assert_eq!(keys.cipher_key.len(), 32);
         assert_eq!(keys.iv.len(), 16);
         assert_eq!(keys.mac_key.len(), 20);
+    }
+
+    #[test]
+    fn an_encrypted_v2_blob_preserves_all_blocks_and_putty_padding() {
+        use aes::cipher::{block_padding::NoPadding, BlockModeEncrypt, KeyIvInit};
+
+        let mut file = parse(&ed25519_ppk_v3()).unwrap();
+        file.version = 2;
+        file.encryption = "aes256-cbc".into();
+        let keys = derive_v2("test passphrase");
+        let mut plain = file.private_blob.clone();
+        plain.resize(48, 0xa5);
+        let mut mac = HmacSha1::new_from_slice(&keys.mac_key).unwrap();
+        mac.update(&mac_payload(&file, &plain));
+        file.mac = hex(&mac.finalize().into_bytes());
+        file.private_blob = plain.clone();
+        cbc::Encryptor::<aes::Aes256>::new_from_slices(&keys.cipher_key, &keys.iv)
+            .unwrap()
+            .encrypt_padded::<NoPadding>(&mut file.private_blob, plain.len())
+            .unwrap();
+        assert_eq!(
+            decrypt_private_blob(&file, Some("test passphrase")).unwrap(),
+            plain
+        );
+        assert!(matches!(
+            decrypt_private_blob(&file, Some("wrong")),
+            Err(PpkError::WrongPassphrase)
+        ));
     }
 
     #[test]

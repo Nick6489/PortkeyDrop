@@ -19,6 +19,9 @@ pub const ID_IMPORT_CONNECTIONS: Id = BASE + 6;
 pub const ID_TRANSFER: Id = BASE + 10;
 pub const ID_UPLOAD: Id = BASE + 11;
 pub const ID_DOWNLOAD: Id = BASE + 12;
+pub const ID_QUEUE_SELECTED: Id = BASE + 16;
+pub const ID_START_QUEUE: Id = BASE + 17;
+pub const ID_REPORT_SPEED: Id = BASE + 15;
 pub const ID_TRANSFER_QUEUE: Id = BASE + 13;
 pub const ID_RETRY_LAST_FAILED: Id = BASE + 14;
 
@@ -55,256 +58,72 @@ pub const ID_TRAY_SHOW: Id = BASE + 70;
 pub const ID_TRAY_QUEUE: Id = BASE + 71;
 pub const ID_TRAY_UPDATES: Id = BASE + 72;
 
-/// How a shortcut reaches its command.
-///
-/// Recorded so the audit test can tell "deliberately handled by a control"
-/// apart from "nobody bound this at all" — the mistake that left F6 and the
-/// pane-focus keys dead while the help window still advertised them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Binding {
-    /// A menu item carries the accelerator, so wxWidgets registers it
-    /// frame-wide and the command is also discoverable by browsing the menus.
-    Menu(Id),
-    /// A control handles the key itself. Frame-wide accelerators are wrong for
-    /// these: Delete and F2 as menubar accelerators would fire inside every
-    /// text field in the window.
-    Control,
-    /// A dialog handles the key while it is open.
-    Dialog,
+pub const ID_OTHER_PANE: Id = BASE + 73;
+
+use portkeydrop_core::shortcuts::{Action, Keyboard, SHORTCUTS};
+
+pub fn menu_id(action: Action) -> Option<Id> {
+    Some(match action {
+        Action::QuickConnect => ID_QUICK_CONNECT,
+        Action::ConnectFromBar => ID_CONNECT_FROM_BAR,
+        Action::SiteManager => ID_SITE_MANAGER,
+        Action::Disconnect => ID_DISCONNECT,
+        Action::SwitchPaneFocus => ID_SWITCH_PANE_FOCUS,
+        Action::OtherPane => ID_OTHER_PANE,
+        Action::FocusLocalPane => ID_FOCUS_LOCAL_PANE,
+        Action::FocusRemotePane => ID_FOCUS_REMOTE_PANE,
+        Action::FocusActivityLog => ID_FOCUS_ACTIVITY_LOG,
+        Action::FocusAddressBar => ID_FOCUS_ADDRESS_BAR,
+        Action::HomeDir => ID_HOME_DIR,
+        Action::Transfer => ID_TRANSFER,
+        Action::Upload => ID_UPLOAD,
+        Action::Download => ID_DOWNLOAD,
+        Action::Paste => ID_PASTE,
+        Action::QueueSelected => ID_QUEUE_SELECTED,
+        Action::StartQueue => ID_START_QUEUE,
+        Action::ReportSpeed => ID_REPORT_SPEED,
+        Action::TransferQueue => ID_TRANSFER_QUEUE,
+        Action::Mkdir => ID_MKDIR,
+        Action::Properties => ID_PROPERTIES,
+        Action::Refresh => ID_REFRESH,
+        Action::Filter => ID_FILTER,
+        Action::Settings => ID_SETTINGS,
+        Action::Exit => wxdragon::prelude::ID_EXIT,
+        _ => return None,
+    })
 }
 
-/// One entry in the keyboard shortcut reference.
-pub struct Shortcut {
-    /// Section heading in the Keyboard Shortcuts window.
-    pub section: &'static str,
-    /// The key combination as the user types it.
-    pub keys: &'static str,
-    /// What it does.
-    pub description: &'static str,
-    /// Where the key is actually handled.
-    pub binding: Binding,
-}
-
-/// The accelerator to put on a menu item, taken from the shortcut table.
-///
-/// Menus read their accelerators from here rather than repeating the string,
-/// so the help window and the menus cannot disagree.
-pub fn accelerator_for(command: Id) -> Option<&'static str> {
-    SHORTCUTS
+pub fn labelled(map: &Keyboard, label: &str, command: Id) -> String {
+    let keys = SHORTCUTS
         .iter()
-        .find(|shortcut| shortcut.binding == Binding::Menu(command))
-        .map(|shortcut| shortcut.keys)
+        .find(|s| menu_id(s.action) == Some(command))
+        .map(|s| map.accelerator(s.action))
+        .unwrap_or_default();
+    wx_utils::menu_label(label, &keys)
 }
 
-/// A menu label with its accelerator from the shortcut table appended.
-pub fn labelled(label: &str, command: Id) -> String {
-    menu_label(label, accelerator_for(command))
-}
-
-pub const SHORTCUTS: &[Shortcut] = &[
-    Shortcut {
-        section: "Connection",
-        keys: "Ctrl+N",
-        description: "Focus the quick connect bar",
-        binding: Binding::Menu(ID_QUICK_CONNECT),
-    },
-    Shortcut {
-        section: "Connection",
-        keys: "Enter",
-        description: "Connect, from any quick connect field",
-        binding: Binding::Control,
-    },
-    Shortcut {
-        section: "Connection",
-        keys: "Ctrl+Enter",
-        description: "Connect using the quick connect bar, from anywhere",
-        binding: Binding::Menu(ID_CONNECT_FROM_BAR),
-    },
-    Shortcut {
-        section: "Connection",
-        keys: "Escape",
-        description: "Hide the quick connect bar while connected",
-        binding: Binding::Control,
-    },
-    Shortcut {
-        section: "Connection",
-        keys: "Ctrl+S",
-        description: "Site Manager",
-        binding: Binding::Menu(ID_SITE_MANAGER),
-    },
-    Shortcut {
-        section: "Navigation",
-        keys: "F6",
-        description: "Cycle between panes: local, remote, activity log",
-        binding: Binding::Menu(ID_SWITCH_PANE_FOCUS),
-    },
-    Shortcut {
-        section: "Navigation",
-        keys: "Ctrl+1",
-        description: "Focus local files",
-        binding: Binding::Menu(ID_FOCUS_LOCAL_PANE),
-    },
-    Shortcut {
-        section: "Navigation",
-        keys: "Ctrl+2",
-        description: "Focus remote files",
-        binding: Binding::Menu(ID_FOCUS_REMOTE_PANE),
-    },
-    Shortcut {
-        section: "Navigation",
-        keys: "Ctrl+3",
-        description: "Focus the activity log",
-        binding: Binding::Menu(ID_FOCUS_ACTIVITY_LOG),
-    },
-    Shortcut {
-        section: "Navigation",
-        keys: "Ctrl+L",
-        description: "Focus the path bar, or the quick connect bar",
-        binding: Binding::Menu(ID_FOCUS_ADDRESS_BAR),
-    },
-    Shortcut {
-        section: "Navigation",
-        keys: "Enter",
-        description: "Open the selected directory",
-        binding: Binding::Control,
-    },
-    Shortcut {
-        section: "Navigation",
-        keys: "Backspace",
-        description: "Go to the parent directory",
-        binding: Binding::Control,
-    },
-    Shortcut {
-        section: "Navigation",
-        keys: "Alt+Left",
-        description: "Go to the parent directory",
-        binding: Binding::Control,
-    },
-    Shortcut {
-        section: "Navigation",
-        keys: "Alt+Up",
-        description: "Go to the parent directory",
-        binding: Binding::Control,
-    },
-    Shortcut {
-        section: "Navigation",
-        keys: "Ctrl+Up",
-        description: "Go to the parent directory",
-        binding: Binding::Control,
-    },
-    Shortcut {
-        section: "Navigation",
-        keys: "Ctrl+[",
-        description: "Go to the parent directory",
-        binding: Binding::Control,
-    },
-    Shortcut {
-        section: "Navigation",
-        keys: "Ctrl+H",
-        description: "Go to the home directory",
-        binding: Binding::Menu(ID_HOME_DIR),
-    },
-    Shortcut {
-        section: "Transfers",
-        keys: "Ctrl+T",
-        description: "Transfer the selection: upload from local, download from remote",
-        binding: Binding::Menu(ID_TRANSFER),
-    },
-    Shortcut {
-        section: "Transfers",
-        keys: "Ctrl+U",
-        description: "Upload the selected local items",
-        binding: Binding::Menu(ID_UPLOAD),
-    },
-    Shortcut {
-        section: "Transfers",
-        keys: "Ctrl+D",
-        description: "Download the selected remote items",
-        binding: Binding::Menu(ID_DOWNLOAD),
-    },
-    Shortcut {
-        section: "Transfers",
-        keys: "Ctrl+V",
-        description: "Paste files from the clipboard into the focused pane",
-        binding: Binding::Menu(ID_PASTE),
-    },
-    Shortcut {
-        section: "Transfers",
-        keys: "Ctrl+Shift+T",
-        description: "Show the transfer queue",
-        binding: Binding::Menu(ID_TRANSFER_QUEUE),
-    },
-    Shortcut {
-        section: "File operations",
-        keys: "Delete",
-        description: "Delete the selection",
-        binding: Binding::Control,
-    },
-    Shortcut {
-        section: "File operations",
-        keys: "F2",
-        description: "Rename the selection",
-        binding: Binding::Control,
-    },
-    Shortcut {
-        section: "File operations",
-        keys: "Ctrl+Shift+N",
-        description: "New directory",
-        binding: Binding::Menu(ID_MKDIR),
-    },
-    Shortcut {
-        section: "File operations",
-        keys: "Ctrl+I",
-        description: "File properties",
-        binding: Binding::Menu(ID_PROPERTIES),
-    },
-    Shortcut {
-        section: "File operations",
-        keys: "Ctrl+R",
-        description: "Refresh the active pane",
-        binding: Binding::Menu(ID_REFRESH),
-    },
-    Shortcut {
-        section: "File operations",
-        keys: "Ctrl+F",
-        description: "Filter the file list",
-        binding: Binding::Menu(ID_FILTER),
-    },
-    Shortcut {
-        section: "File operations",
-        keys: "Shift+F10",
-        description: "Context menu",
-        binding: Binding::Control,
-    },
-];
-
-/// The Keyboard Shortcuts window's text, grouped by section.
-pub fn shortcuts_text() -> String {
-    let mut out = String::new();
-    let mut current_section = "";
-    for shortcut in SHORTCUTS {
-        if shortcut.section != current_section {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(shortcut.section);
-            out.push('\n');
-            current_section = shortcut.section;
+pub fn shortcuts_text(map: &Keyboard) -> String {
+    let mut out = format!("{} keyboard shortcuts\n", map.profile.name());
+    let mut section = "";
+    for item in SHORTCUTS {
+        let keys = map.keys(item.action);
+        if keys.is_empty() {
+            continue;
         }
-        out.push_str(&format!(
-            "  {:<16}{}\n",
-            shortcut.keys, shortcut.description
-        ));
+        if item.section != section {
+            section = item.section;
+            out.push_str(&format!("\n{section}\n"));
+        }
+        let display = if cfg!(target_os = "macos") {
+            map.chord(item.action)
+                .map(|key| key.to_display_string())
+                .unwrap_or_else(|| keys.to_owned())
+        } else {
+            keys.to_owned()
+        };
+        out.push_str(&format!("  {display:<16}{}\n", item.description));
     }
     out
-}
-
-/// A menu label with its accelerator appended, as wxWidgets expects.
-pub fn menu_label(label: &str, accelerator: Option<&str>) -> String {
-    match accelerator {
-        Some(keys) => format!("{label}\t{keys}"),
-        None => label.to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -316,6 +135,7 @@ mod tests {
     fn every_command_id_is_distinct() {
         // A duplicate would silently route one menu item to another's handler.
         let ids = [
+            ID_OTHER_PANE,
             ID_CONNECT,
             ID_DISCONNECT,
             ID_SITE_MANAGER,
@@ -325,6 +145,9 @@ mod tests {
             ID_TRANSFER,
             ID_UPLOAD,
             ID_DOWNLOAD,
+            ID_QUEUE_SELECTED,
+            ID_START_QUEUE,
+            ID_REPORT_SPEED,
             ID_TRANSFER_QUEUE,
             ID_RETRY_LAST_FAILED,
             ID_REFRESH,
@@ -368,7 +191,7 @@ mod tests {
 
     #[test]
     fn the_shortcut_reference_covers_every_documented_group() {
-        let text = shortcuts_text();
+        let text = shortcuts_text(&Keyboard::default());
         for section in ["Connection", "Navigation", "Transfers", "File operations"] {
             assert!(text.contains(section), "missing section {section}");
         }
@@ -376,118 +199,88 @@ mod tests {
 
     #[test]
     fn the_shortcut_reference_lists_the_transfer_keys() {
-        let text = shortcuts_text();
-        assert!(text.contains("Ctrl+T"));
-        assert!(text.contains("Ctrl+U"));
-        assert!(text.contains("Ctrl+D"));
-        assert!(text.contains("Ctrl+Shift+T"));
-    }
-
-    #[test]
-    fn each_shortcut_appears_under_its_own_section_once() {
-        let text = shortcuts_text();
-        assert_eq!(text.matches("Navigation\n").count(), 1);
-        // Enter is listed under both Connection and Navigation, which is
-        // intentional: it does different things in each context.
-        assert_eq!(
-            SHORTCUTS.iter().filter(|item| item.keys == "Enter").count(),
-            2
-        );
-    }
-
-    #[test]
-    fn every_shortcut_entry_is_filled_in() {
-        for shortcut in SHORTCUTS {
-            assert!(!shortcut.keys.is_empty());
-            assert!(!shortcut.description.is_empty());
-            assert!(!shortcut.section.is_empty());
+        let text = shortcuts_text(&Keyboard::default());
+        let expected = if cfg!(target_os = "macos") {
+            ["Cmd+T", "Cmd+U", "Cmd+D", "Shift+Cmd+T"]
+        } else {
+            ["Ctrl+T", "Ctrl+U", "Ctrl+D", "Ctrl+Shift+T"]
+        };
+        for key in expected {
+            assert!(text.contains(key), "{key}");
         }
     }
 
     #[test]
-    fn every_menu_bound_shortcut_resolves_to_its_accelerator() {
-        // The regression this guards: the help window advertised F6 and the
-        // pane-focus keys while no menu item carried them, so they did nothing.
+    fn every_frame_command_has_one_menu_id_and_controls_have_none() {
+        use portkeydrop_core::shortcuts::Scope;
+        let mut seen = HashSet::new();
         for shortcut in SHORTCUTS {
-            if let Binding::Menu(command) = shortcut.binding {
-                assert_eq!(
-                    accelerator_for(command),
-                    Some(shortcut.keys),
-                    "{} is advertised but no menu item claims it",
-                    shortcut.keys
-                );
+            let id = menu_id(shortcut.action);
+            assert_eq!(id.is_some(), shortcut.scope == Scope::Menu);
+            if let Some(id) = id {
+                assert!(seen.insert(id));
             }
         }
     }
 
     #[test]
-    fn the_navigation_keys_are_menu_bound() {
-        // These are the ones that silently went missing. A menu item is what
-        // makes wxWidgets register the accelerator frame-wide.
-        for keys in ["F6", "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+L", "Ctrl+Enter"] {
-            let shortcut = SHORTCUTS
-                .iter()
-                .find(|shortcut| shortcut.keys == keys)
-                .unwrap_or_else(|| panic!("{keys} is not in the shortcut table"));
-            assert!(
-                matches!(shortcut.binding, Binding::Menu(_)),
-                "{keys} must be on a menu item to work frame-wide"
-            );
-        }
-    }
-
-    #[test]
-    fn keys_that_must_not_be_frame_wide_are_control_bound() {
-        // Delete and F2 as menubar accelerators would fire inside every text
-        // field in the window, so they belong to the file lists.
-        for keys in [
-            "Delete",
-            "F2",
-            "Backspace",
-            "Alt+Left",
-            "Alt+Up",
-            "Ctrl+Up",
-            "Ctrl+[",
-            "Escape",
-            "Shift+F10",
+    fn speed_and_pane_switch_are_in_both_profiles() {
+        for profile in [
+            portkeydrop_core::shortcuts::Profile::PortkeyDrop,
+            portkeydrop_core::shortcuts::Profile::FlashFxp,
         ] {
-            let shortcut = SHORTCUTS
-                .iter()
-                .find(|shortcut| shortcut.keys == keys)
-                .unwrap();
-            assert_eq!(
-                shortcut.binding,
-                Binding::Control,
-                "{keys} must be handled by a control, not the menubar"
+            let mut map = Keyboard::default();
+            map.profile = profile;
+            assert_eq!(labelled(&map, "Speed", ID_REPORT_SPEED), "Speed\tCtrl+4");
+            assert_eq!(labelled(&map, "Switch", ID_OTHER_PANE), "Switch\tCtrl+Tab");
+            let help = shortcuts_text(&map);
+            let modifier = if cfg!(target_os = "macos") {
+                "Cmd"
+            } else {
+                "Ctrl"
+            };
+            assert!(
+                help.contains(&format!("{modifier}+4"))
+                    && help.contains(&format!("{modifier}+Tab"))
             );
         }
     }
 
     #[test]
-    fn one_command_does_not_claim_two_accelerators() {
-        let mut commands: Vec<Id> = SHORTCUTS
-            .iter()
-            .filter_map(|shortcut| match shortcut.binding {
-                Binding::Menu(command) => Some(command),
-                _ => None,
-            })
-            .collect();
-        let total = commands.len();
-        commands.sort_unstable();
-        commands.dedup();
-        assert_eq!(commands.len(), total, "a command has two accelerators");
+    fn queue_and_exit_are_distinct_in_flashfxp() {
+        let mut map = Keyboard::default();
+        assert_eq!(labelled(&map, "Queue", ID_QUEUE_SELECTED), "Queue");
+        map.profile = portkeydrop_core::shortcuts::Profile::FlashFxp;
+        let modifier = if cfg!(target_os = "macos") {
+            "RawCtrl"
+        } else {
+            "Ctrl"
+        };
+        assert_eq!(
+            labelled(&map, "Queue", ID_QUEUE_SELECTED),
+            format!("Queue\t{modifier}+Q")
+        );
+        assert_eq!(
+            labelled(&map, "Start", ID_START_QUEUE),
+            format!("Start\t{modifier}+Z")
+        );
+        assert_eq!(
+            labelled(&map, "Exit", wxdragon::prelude::ID_EXIT),
+            "Exit\tAlt+X"
+        );
     }
 
     #[test]
-    fn menu_labels_pull_their_accelerator_from_the_table() {
-        assert_eq!(labelled("&Refresh", ID_REFRESH), "&Refresh	Ctrl+R");
-        // A command with no advertised shortcut gets a bare label.
-        assert_eq!(labelled("&Disconnect", ID_DISCONNECT), "&Disconnect");
-    }
-
-    #[test]
-    fn menu_labels_carry_their_accelerator_after_a_tab() {
-        assert_eq!(menu_label("&Refresh", Some("Ctrl+R")), "&Refresh\tCtrl+R");
-        assert_eq!(menu_label("&Disconnect", None), "&Disconnect");
+    fn menus_and_help_use_the_active_profile() {
+        use portkeydrop_core::shortcuts::Profile;
+        let mut map = Keyboard::default();
+        assert_eq!(labelled(&map, "&Refresh", ID_REFRESH), "&Refresh\tCtrl+R");
+        assert_eq!(labelled(&map, "&Disconnect", ID_DISCONNECT), "&Disconnect");
+        map.profile = Profile::FlashFxp;
+        assert_eq!(labelled(&map, "&Refresh", ID_REFRESH), "&Refresh\tF5");
+        assert!(shortcuts_text(&map).contains("F5"));
+        map.set(Action::Refresh, None);
+        assert_eq!(labelled(&map, "&Refresh", ID_REFRESH), "&Refresh");
+        assert!(!shortcuts_text(&map).contains("Refresh the active pane"));
     }
 }

@@ -73,6 +73,12 @@ fn main() {
         let frame = MainFrame::create(state);
         wxdragon::set_top_window(&frame.frame);
     });
+
+    // wx has released the windows and keyboard focus. The process-wide mixer
+    // and pending cue workers can now drain without blocking any GUI events.
+    portkeydrop_core::soundpacks::wait_for_playback(
+        portkeydrop_core::soundpacks::EXIT_SOUND_TIMEOUT,
+    );
 }
 
 /// Set up logging from the command line options.

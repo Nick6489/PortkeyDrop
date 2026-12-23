@@ -19,6 +19,7 @@ use wxdragon::prelude::*;
 use portkeydrop_core::protocols::{self, RemoteFile};
 
 use portkeydrop_core::sites::Site;
+use portkeydrop_core::transfer::{Direction, TransferJob};
 
 use portkeydrop_core::updater::{
     apply_update, can_auto_apply, ApplyContext, UpdateError, UpdateInfo,
@@ -67,8 +68,30 @@ impl MainFrame {
         self.transfer_files(Side::Remote, files);
     }
 
-    /// Queue a transfer of `files` from `side`.
+    pub(super) fn queue_selection(&self) {
+        let side = self.active_side();
+        self.submit_selection(side, self.pane(side).selected_files(), true);
+    }
+
+    pub(super) fn start_queue(&self) {
+        let Some(client) = self.state.borrow().client() else {
+            self.announce("Connect to a server before starting the queue");
+            return;
+        };
+        let count = self.state.borrow().transfers.start_queue(&client);
+        match count {
+            0 => self.announce("No transfers queued for this connection"),
+            1 => self.announce("Starting one queued transfer"),
+            _ => self.announce(&format!("Starting {count} queued transfers")),
+        }
+    }
+
+    /// Transfer immediately, including activation with Enter.
     pub(super) fn transfer_files(&self, side: Side, files: Vec<RemoteFile>) {
+        self.submit_selection(side, files, false);
+    }
+
+    fn submit_selection(&self, side: Side, files: Vec<RemoteFile>, hold: bool) {
         if files.is_empty() {
             self.announce("Nothing is selected");
 
@@ -93,9 +116,9 @@ impl MainFrame {
 
         for file in files {
             let queued_this = match side {
-                Side::Local => self.queue_upload(&client, &file, &overwrite_mode, batch),
+                Side::Local => self.queue_upload(&client, &file, &overwrite_mode, batch, hold),
 
-                Side::Remote => self.queue_download(&client, &file, &overwrite_mode, batch),
+                Side::Remote => self.queue_download(&client, &file, &overwrite_mode, batch, hold),
             };
 
             if queued_this {
@@ -104,7 +127,12 @@ impl MainFrame {
         }
 
         if queued > 0 {
-            self.state.borrow_mut().play_sound("transfer_queued");
+            if hold {
+                self.state.borrow().save_queue();
+            }
+            if hold || queued > 1 {
+                self.state.borrow().play_sound("transfer_queued");
+            }
 
             self.announce(&format!(
                 "{queued} transfer{} queued",
@@ -123,6 +151,7 @@ impl MainFrame {
         overwrite_mode: &str,
 
         batch: bool,
+        hold: bool,
     ) -> bool {
         let remote_dir = self.pane(Side::Remote).path();
 
@@ -169,14 +198,14 @@ impl MainFrame {
             false
         };
 
-        self.state.borrow().transfers.submit_upload(
-            Arc::clone(client),
-            &file.path,
-            &destination,
-            size,
-            file.is_dir,
-            overwrite,
-        );
+        let mut job = TransferJob::new(Direction::Upload, &file.path, &destination);
+        job.total_bytes = size;
+        job.recursive = file.is_dir;
+        job.overwrite_existing = overwrite;
+        self.state
+            .borrow()
+            .transfers
+            .submit_job(Arc::clone(client), job, hold);
 
         self.log(&format!("Queued upload of {} to {destination}.", file.name));
 
@@ -193,6 +222,7 @@ impl MainFrame {
         overwrite_mode: &str,
 
         batch: bool,
+        hold: bool,
     ) -> bool {
         let local_dir = PathBuf::from(self.pane(Side::Local).path());
 
@@ -225,14 +255,18 @@ impl MainFrame {
             false
         };
 
-        self.state.borrow().transfers.submit_download(
-            Arc::clone(client),
+        let mut job = TransferJob::new(
+            Direction::Download,
             &file.path,
-            &destination.to_string_lossy(),
-            file.size,
-            file.is_dir,
-            overwrite,
+            destination.to_string_lossy(),
         );
+        job.total_bytes = file.size;
+        job.recursive = file.is_dir;
+        job.overwrite_existing = overwrite;
+        self.state
+            .borrow()
+            .transfers
+            .submit_job(Arc::clone(client), job, hold);
 
         self.log(&format!(
             "Queued download of {} to {}.",
@@ -325,16 +359,11 @@ impl MainFrame {
             return;
         };
 
-        if self.state.borrow().transfers.retry(&job_id, client) {
+        if self.retry_transfer(&job_id, client) {
             self.announce("Retrying the last failed transfer");
         } else {
             self.announce("That transfer can no longer be retried");
         }
-    }
-
-    /// Show the transfer queue.
-    pub(super) fn show_transfer_queue(&self) {
-        dialogs::transfer_queue::show(self);
     }
 
     // ---------------------------------------------------------------
@@ -743,11 +772,11 @@ impl MainFrame {
             return;
         }
 
-        let Ok(info) = self.connection_from_bar() else {
+        let Some(info) = self.last_connection() else {
             prompts::error(
                 &self.frame,
                 "Could not save",
-                "The connection details could not be read from the quick connect bar.",
+                "The connection details could not be read from Quick Connect.",
             );
 
             return;
@@ -805,7 +834,8 @@ impl MainFrame {
     // ---------------------------------------------------------------
 
     pub(super) fn show_shortcuts(&self) {
-        dialogs::show_text_window(&self.frame, "Keyboard Shortcuts", &ids::shortcuts_text());
+        let text = ids::shortcuts_text(&self.state.borrow().settings.keyboard);
+        dialogs::show_text_window(&self.frame, "Keyboard Shortcuts", &text);
     }
 
     pub(super) fn show_about(&self) {
@@ -1116,15 +1146,12 @@ impl MainFrame {
                 // Saves the queue and settings, closes the window, and lets go
                 // of the connection.
                 self.force_exit();
-                // Then leave, without waiting for the event loop to agree.
-                // The helper does not start Setup until this process is gone,
-                // so anything still holding the loop up strands the update
-                // rather than delaying it -- and the download's progress
-                // dialog does exactly that, because destroying a window only
-                // queues it for deletion on an idle cycle that never comes
-                // once the frame has closed. Everything worth keeping has
-                // already been written by `force_exit`.
-                std::process::exit(0);
+                // A progress dialog awaiting deferred destruction can keep
+                // wx alive. End the loop explicitly so main drains the exit
+                // cue and the installer can observe normal process exit.
+                if let Some(app) = wxdragon::app::get_app_instance() {
+                    app.exit_main_loop();
+                }
             }
             Ok(false) => self.report_apply_failure(path, "this install cannot update itself"),
             Err(err) => self.report_apply_failure(path, &err.to_string()),

@@ -28,7 +28,7 @@ jobs:
     if: github.ref == 'refs/heads/dev' || github.base_ref == 'dev'
     steps:
     - name: Checkout code
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         fetch-depth: 0
 
@@ -69,12 +69,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
 
     - name: Set up Python
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
-        python-version: "3.12"
+        python-version: "3.x"
 
     - name: Install pytest
       run: pip install pytest
@@ -91,7 +91,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
 
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -106,7 +106,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
 
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -152,7 +152,7 @@ jobs:
     runs-on: windows-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
 
     - name: Install Rust
       id: rust
@@ -161,7 +161,7 @@ jobs:
         components: clippy
 
     # This preserves Cargo dependencies, but rust-cache's cleanup deletes
-    # wxdragon-sys 0.9.18's extra directories at the target/profile level.
+    # extra directories created by wxdragon-sys at the target/profile level.
     # Preserve those separately below, before the post-job cleanup runs.
     - name: Cache cargo artifacts
       uses: Swatinem/rust-cache@v2
@@ -181,7 +181,7 @@ jobs:
     # Keep the source tree too: the CMake trees refer to its absolute path.
     - name: Restore wxWidgets build
       id: native-cache
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: |
           target/debug/wxWidgets
@@ -201,7 +201,7 @@ jobs:
     # must not lose it, and rust-cache's post-job cleanup must not erase it.
     - name: Save wxWidgets build
       if: steps.native-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: |
           target/debug/wxWidgets

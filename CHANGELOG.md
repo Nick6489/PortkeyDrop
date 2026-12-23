@@ -4,9 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## [0.7.0] - 2026-12-23
+
 ### Changed
+- Windows and macOS users can update to 0.7.0. Linux packages remain paused while compatibility is checked. If an older Linux client offers a Windows or macOS file, skip the update.
+- The transfer queue and activity log now sit below the two file panes. Ctrl+Shift+T focuses the queue. Press Space to hear the selected transfer's latest progress. Quick Connect opens in a dialog.
 - Linux builds now use Ubuntu 24.04 as their baseline so modern speech dependencies can be built. Linux downloads remain paused while packaging is verified.
-- Updated the speech engine to Prismer 0.1.4 and its newer Prism, bringing upstream speech fixes to every platform. Prism is built into the application, so Windows portable copies do not need a separate Prism DLL.
+- Updated the speech engine to Prismer 0.1.7 and its newer Prism, bringing upstream speech fixes to every platform. Prism is built into the application, so Windows portable copies do not need a separate Prism DLL.
 - Speech no longer starts through a system voice just because no screen reader is running. On launch, if no screen reader is there, Portkey Drop asks whether to turn spoken progress messages on. That question is not spoken, No is the default, and the answer is saved. Settings, on the Speech page, can turn speech off entirely, limit it to a screen reader, or allow a voice when no screen reader is running. On Windows, speech rate and volume can be changed only when the voice in use accepts them, such as SAPI or OneCore. A screen reader keeps its own.
 
 - Portkey Drop is now a native application written in Rust rather than Python. The Windows download is about a fifth of the size it was (7 MB portable, down from 36 MB) and starts without unpacking a bundled interpreter first. Everything it did before it still does: SFTP, FTP, FTPS, and WebDAV, the same keyboard shortcuts, the same sound packs, and the same saved sites and passwords, which are read from where the previous version left them.
@@ -20,12 +24,21 @@ All notable changes to this project will be documented in this file.
 - On Linux and macOS the configuration folder and the encrypted password vault were created with whatever permissions the system defaulted to, commonly leaving them readable by every account on the machine. Since the vault's key is derived from the machine and user name rather than a secret, another local user could read the file and work out its key. The folder and the vault are now owner-only, and opening the app tightens an existing install. Windows already restricted them through the user profile.
 
 ### Added
+- Press Ctrl+Tab to switch directly between local and remote files in either keyboard profile. F6 still cycles through all visible panes in the PortkeyDrop profile.
+- The status bar shows the combined upload and download speed. Press Ctrl+4 in either keyboard profile to hear the current speed without moving focus.
+- Choose PortkeyDrop or FlashFXP shortcuts in Settings under Keyboard. Customize each profile independently and see the active keys in Help under Keyboard Shortcuts.
 - A portable copy started on a computer that also has Portkey Drop installed now offers to bring the installed copy's configuration across on first launch: a list of what to copy -- your sites, known hosts, and settings -- and, separately, your saved passwords. The installed copy is read and left exactly as it is. Passwords need the separate question because an installed copy keeps them in the computer's keyring, which a portable copy on a different machine cannot read, so without copying them into the portable copy's own encrypted vault the sites would arrive with every password blank. Both questions are asked once.
 - The Modified column can show how long ago a file changed -- "3 days ago" rather than a date and time -- which is much shorter to listen to when skimming a folder. The exact stamp is still there for comparing two files; choose between them in Settings.
 - The Site Manager has its Browse button back for choosing a private key file, and it opens where the current path points rather than at your home folder.
 - A "Waiting to connect" cue now loops while an SFTP connection is held up waiting for your SSH agent to approve the key. Agents such as Bitwarden show that approval in a box that can open behind the Portkey Drop window with nothing to say it is there; the sound fills that gap and stops the moment the connection succeeds or fails. Give it a sound by adding a `connect_waiting` entry to a sound pack, and mute it in Settings like any other cue.
 
 ### Fixed
+- Quitting releases the window and keyboard focus immediately while the exit sound finishes in the background.
+- In the FlashFXP profile, Ctrl+Q adds selected items to the queue and Ctrl+Z starts the queue. Ctrl+T still transfers immediately. On macOS, use the physical Control key for queue commands. Command+Q always quits.
+- Single immediate transfers play the start sound and skip the queued sound. Batches still play the queued sound when more than one transfer is added.
+- Disconnect is disabled while disconnected. During a connection attempt the button changes to Cancel.
+- Transfer sounds play in order. Rapid repeats of the same cue are combined, and short transfers now announce their outcome even when they finish between screen updates.
+- File commands now follow the local or remote pane when you move between its list and path field, and remember that pane while you use menus or the activity log.
 - Update checks and download links now use the project's new home at Nick6489/PortkeyDrop, and the Windows installer identifies the new publisher.
 - An SFTP download that reaches EOF before receiving the server's reported size now fails with an expected-versus-received byte count instead of appearing complete. Its partial file remains available for retry in the same queue entry. Resumed downloads are checked too, and files whose size is unknown remain supported.
 - Repeating an upload or download command while that transfer is queued or running no longer creates another job for the same source and destination on the same connection. Retrying an older job also checks for an active copy first.
@@ -58,7 +71,7 @@ All notable changes to this project will be documented in this file.
 - Release notes shown in the update window are no longer read out with their formatting characters.
 - SFTP connections left idle were dropped without warning by firewalls and by servers that close quiet sessions, and you only found out when the next thing you did failed. Portkey Drop now sends a keepalive every 60 seconds so the connection keeps answering. The interval is in Settings, and 0 turns it off.
 - The spoken detail setting only ever affected transfer progress announcements. It now governs how often progress is spoken as well: minimal stops progress being announced and verbose announces it twice as often. Setting the interval itself to 0 still silences progress whatever the detail level.
-- The default protocol and the "use AUTH SSL" preference were saved but ignored: the quick connect bar always opened on the same protocol with the SSL box clear. It now starts from your defaults, and saving settings moves it onto whichever of the two you changed rather than resetting a protocol or port you had already typed in.
+- The default protocol and the "use AUTH SSL" preference were saved but ignored: Quick Connect always opened on the same protocol with the SSL box clear. It now starts from your defaults, and saving settings moves it onto whichever of the two you changed rather than resetting a protocol or port you had already typed in.
 
 ## [0.6.0] - 2026-07-24
 

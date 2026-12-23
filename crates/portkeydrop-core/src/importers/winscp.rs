@@ -250,7 +250,7 @@ pub fn decrypt_password(
     if encrypted.is_empty() {
         return Ok(String::new());
     }
-    if encrypted.len() % 2 != 0 || !encrypted.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !encrypted.len().is_multiple_of(2) || !encrypted.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(PasswordError::NotHex);
     }
 
@@ -392,8 +392,10 @@ mod registry {
             let value = match value_type {
                 REG_SZ => {
                     let units: Vec<u16> = data[..data_len as usize]
-                        .chunks_exact(2)
-                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&pair| u16::from_le_bytes(pair))
                         .collect();
                     from_wide(&units)
                 }

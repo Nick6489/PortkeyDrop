@@ -18,23 +18,26 @@ path = "src/main.rs"
 
 [dependencies]
 portkeydrop-core = { path = "../portkeydrop-core" }
-prismer = { version = "=0.1.4", features = ["static"] }
-wxdragon = "0.9"
-anyhow.workspace = true
+prismer = { version = "0.1.7", features = ["static"] }
+live-region = "0.3.3"
+quiet-list = "0.1.2"
+wx-utils = { version = "0.5.3", features = ["shortcuts"] }
+wxdragon = "0.9.25"
 log.workspace = true
-env_logger = "0.11"
+env_logger = "0.11.13"
 chrono.workspace = true
 # Release notes arrive as markdown and are shown in a plain text box.
-pulldown-cmark = { version = "0.13", default-features = false }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true
 
 [build-dependencies]
-pkg-config = "0.3"
+embed-resource = "3"
+pkg-config = "0.3.34"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",

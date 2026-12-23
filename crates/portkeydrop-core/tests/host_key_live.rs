@@ -27,8 +27,9 @@ fn offered_key_with(
 
         async fn check_server_key(
             &mut self,
-            key: &russh::keys::PublicKey,
+            key: &russh::keys::PublicKeyOrCertificate,
         ) -> Result<bool, Self::Error> {
+            let key = key.public_key();
             let algorithm = key.algorithm().as_str().to_string();
             let blob = base64::engine::general_purpose::STANDARD
                 .encode(key.to_bytes().unwrap_or_default());

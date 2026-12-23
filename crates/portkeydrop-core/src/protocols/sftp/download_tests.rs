@@ -2,7 +2,7 @@
 //! packets and resume offsets. No SSH account or external server is needed.
 
 use super::*;
-use russh_sftp::protocol::{Attrs, Data, FileAttributes, Handle, Status, StatusCode};
+use russh_sftp::protocol::{Attrs, Data, FileAttributes, Handle, SftpHandle, Status, StatusCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct DownloadServer {
@@ -48,7 +48,7 @@ impl russh_sftp::server::Handler for DownloadServer {
     async fn read(
         &mut self,
         id: u32,
-        _handle: String,
+        _handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> std::result::Result<Data, Self::Error> {
@@ -68,7 +68,7 @@ impl russh_sftp::server::Handler for DownloadServer {
     async fn close(
         &mut self,
         id: u32,
-        _handle: String,
+        _handle: SftpHandle,
     ) -> std::result::Result<Status, Self::Error> {
         Ok(Status {
             id,

@@ -14,6 +14,19 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    println!("cargo:rerun-if-changed=version.rc");
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let numeric = version.split('-').next().unwrap().replace('.', ",");
+    embed_resource::compile(
+        "version.rc",
+        &[
+            format!("PKD_VERSION={numeric},0"),
+            format!("PKD_VERSION_TEXT={version}"),
+        ],
+    )
+    .manifest_required()
+    .expect("compile Windows resources");
+
     // Only the MSVC linker understands these flags; the GNU toolchain embeds
     // manifests through a resource file instead.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {

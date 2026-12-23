@@ -31,7 +31,9 @@ impl Direction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// Queued, not yet started.
+    /// Held until the user explicitly starts the queue.
+    Queued,
+    /// Dispatched to a worker, not yet started.
     Pending,
     InProgress,
     Complete,
@@ -46,6 +48,7 @@ impl Status {
     /// The text shown in the queue's Status column.
     pub fn label(self) -> &'static str {
         match self {
+            Status::Queued => "queued",
             Status::Pending => "pending",
             Status::InProgress => "in progress",
             Status::Complete => "complete",
@@ -64,7 +67,10 @@ impl Status {
     ///
     /// Finished work is not worth restoring; a job still waiting is.
     pub fn is_persistable(self) -> bool {
-        matches!(self, Status::Pending | Status::Failed | Status::Restored)
+        matches!(
+            self,
+            Status::Queued | Status::Pending | Status::Failed | Status::Restored
+        )
     }
 }
 

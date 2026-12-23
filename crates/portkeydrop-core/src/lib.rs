@@ -13,6 +13,7 @@ pub mod portable;
 pub mod private_files;
 pub mod protocols;
 pub mod settings;
+pub mod shortcuts;
 pub mod sites;
 pub mod sound_events;
 pub mod soundpacks;
@@ -41,6 +42,25 @@ pub fn nightly_date() -> Option<&'static str> {
 
 /// The product name as shown in window titles and the notification area.
 pub const APP_NAME: &str = "Portkey Drop";
+
+/// quick-xml emits references separately, even in the middle of a field.
+/// Preserve whitespace between fragments until the complete value is read.
+pub(crate) fn append_xml_text(
+    value: &mut String,
+    event: &quick_xml::events::Event<'_>,
+) -> Result<(), quick_xml::Error> {
+    use quick_xml::events::Event;
+    match event {
+        Event::Text(text) => value.push_str(text),
+        Event::CData(data) => value.push_str(data),
+        Event::GeneralRef(name) => value.push_str(&quick_xml::escape::unescape(&format!(
+            "&{};",
+            name.as_ref()
+        ))?),
+        _ => {}
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

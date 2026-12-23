@@ -16,6 +16,10 @@ impl ConnectionAttempts {
         self.active
     }
 
+    pub fn is_pending(&self) -> bool {
+        self.active.is_some()
+    }
+
     pub fn is_current(&self, attempt: u64) -> bool {
         self.active == Some(attempt)
     }
@@ -40,9 +44,12 @@ mod tests {
     #[test]
     fn repeated_connect_starts_one_attempt() {
         let mut attempts = ConnectionAttempts::default();
+        assert!(!attempts.is_pending());
         let first = attempts.begin().unwrap();
+        assert!(attempts.is_pending());
         assert_eq!(attempts.begin(), None);
         assert!(attempts.finish(first));
+        assert!(!attempts.is_pending());
         assert_ne!(attempts.begin().unwrap(), first);
     }
 

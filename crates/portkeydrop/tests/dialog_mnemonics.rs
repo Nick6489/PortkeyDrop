@@ -162,8 +162,8 @@ fn the_import_access_keys_are_unique() {
 }
 
 #[test]
-fn the_transfer_queue_access_keys_are_unique() {
-    assert_unique("transfer_queue.rs");
+fn the_quick_connect_access_keys_are_unique() {
+    assert_unique("../quick_connect.rs");
 }
 
 #[test]

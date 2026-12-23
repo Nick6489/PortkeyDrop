@@ -13,7 +13,7 @@ pub mod queue_file;
 pub mod resume;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::time::Duration;
@@ -55,6 +55,8 @@ pub struct TransferService {
     receiver: Arc<Mutex<Receiver<QueuedWork>>>,
     workers: Mutex<Vec<Worker>>,
     on_change: Arc<Mutex<Option<ChangeCallback>>>,
+    started: AtomicBool,
+    payload_bytes: AtomicU64,
     resume_enabled: Arc<AtomicBool>,
 }
 
@@ -68,6 +70,8 @@ impl TransferService {
             receiver: Arc::new(Mutex::new(receiver)),
             workers: Mutex::new(Vec::new()),
             on_change: Arc::new(Mutex::new(None)),
+            started: AtomicBool::new(false),
+            payload_bytes: AtomicU64::new(0),
             resume_enabled: Arc::new(AtomicBool::new(true)),
         });
         service.set_worker_count(worker_count);
@@ -131,8 +135,10 @@ impl TransferService {
         let jobs = self.jobs.lock().ok()?;
         jobs.iter()
             .find(|job| {
-                matches!(job.status, Status::Pending | Status::InProgress)
-                    && job.session_id == session_id
+                matches!(
+                    job.status,
+                    Status::Queued | Status::Pending | Status::InProgress
+                ) && job.session_id == session_id
                     && job.direction == direction
                     && job.source == source
                     && match direction {
@@ -153,7 +159,11 @@ impl TransferService {
     pub fn active_count(&self) -> usize {
         self.jobs
             .lock()
-            .map(|jobs| jobs.iter().filter(|job| !job.status.is_finished()).count())
+            .map(|jobs| {
+                jobs.iter()
+                    .filter(|job| matches!(job.status, Status::Pending | Status::InProgress))
+                    .count()
+            })
             .unwrap_or(0)
     }
 
@@ -202,14 +212,7 @@ impl TransferService {
         job.total_bytes = total_bytes;
         job.recursive = recursive;
         job.overwrite_existing = overwrite_existing;
-        // Submission runs on the UI thread. An active transfer may hold the
-        // client for a whole scan or file; let the worker fill this in later
-        // rather than blocking the next item in a multi-selection.
-        job.protocol = client
-            .try_lock()
-            .map(|client| client.protocol().as_str().to_string())
-            .unwrap_or_default();
-        self.enqueue(job, client)
+        self.submit_job(client, job, false)
     }
 
     /// Queue an upload.
@@ -226,12 +229,65 @@ impl TransferService {
         job.total_bytes = total_bytes;
         job.recursive = recursive;
         job.overwrite_existing = overwrite_existing;
-        // As with downloads, protocol metadata must not stall UI submission.
+        self.submit_job(client, job, false)
+    }
+
+    /// Keep a queue-only item off the worker channel until explicit dispatch.
+    pub fn submit_job(&self, client: SharedClient, mut job: TransferJob, hold: bool) -> String {
+        job.status = if hold {
+            Status::Queued
+        } else {
+            Status::Pending
+        };
+        // The UI must not wait for a transfer to release the protocol client.
         job.protocol = client
             .try_lock()
-            .map(|client| client.protocol().as_str().to_string())
+            .map(|c| c.protocol().as_str().to_string())
             .unwrap_or_default();
         self.enqueue(job, client)
+    }
+
+    /// Dispatch only items held for this connection. Failed and restored jobs
+    /// still require an explicit retry.
+    pub fn start_queue(&self, client: &SharedClient) -> usize {
+        let session = Some(Arc::as_ptr(client) as usize);
+        let mut count = 0;
+        if let Ok(mut jobs) = self.jobs.lock() {
+            for job in jobs
+                .iter_mut()
+                .filter(|job| job.status == Status::Queued && job.session_id == session)
+            {
+                job.status = Status::Pending;
+                let _ = self.sender.send(QueuedWork {
+                    job_id: job.id.clone(),
+                    client: Arc::clone(client),
+                });
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.notify_change();
+        }
+        count
+    }
+
+    /// Invalidate the connection identity before its address can be reused.
+    pub fn detach_queue(&self, client: &SharedClient) {
+        let session = Some(Arc::as_ptr(client) as usize);
+        let mut changed = false;
+        if let Ok(mut jobs) = self.jobs.lock() {
+            for job in jobs
+                .iter_mut()
+                .filter(|job| job.status == Status::Queued && job.session_id == session)
+            {
+                job.status = Status::Restored;
+                job.session_id = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.notify_change();
+        }
     }
 
     /// Add jobs restored from a previous session.
@@ -252,7 +308,10 @@ impl TransferService {
                 job.request_cancel();
                 // A job that has not started yet will never reach a worker's
                 // cancel check, so it is marked here.
-                if matches!(job.status, Status::Pending | Status::Restored) {
+                if matches!(
+                    job.status,
+                    Status::Queued | Status::Pending | Status::Restored
+                ) {
                     job.status = Status::Cancelled;
                 }
             }
@@ -267,7 +326,10 @@ impl TransferService {
         let removed = match self.jobs.lock() {
             Ok(mut jobs) => {
                 let before = jobs.len();
-                jobs.retain(|job| !(job.id == job_id && job.status.is_finished()));
+                jobs.retain(|job| {
+                    !(job.id == job_id
+                        && (job.status.is_finished() || job.status == Status::Queued))
+                });
                 jobs.len() != before
             }
             Err(_) => false,
@@ -350,6 +412,7 @@ impl TransferService {
 
     fn enqueue(&self, mut job: TransferJob, client: SharedClient) -> String {
         let job_id = job.id.clone();
+        let held = job.status == Status::Queued;
         if let Ok(mut jobs) = self.jobs.lock() {
             // Check and insert under one lock: concurrent submissions must
             // return the same ID and schedule exactly one worker invocation.
@@ -361,10 +424,12 @@ impl TransferService {
             job.session_id = Some(Arc::as_ptr(&client) as usize);
             jobs.push(job);
         }
-        let _ = self.sender.send(QueuedWork {
-            job_id: job_id.clone(),
-            client,
-        });
+        if !held {
+            let _ = self.sender.send(QueuedWork {
+                job_id: job_id.clone(),
+                client,
+            });
+        }
         self.notify_change();
         job_id
     }
@@ -473,20 +538,19 @@ impl TransferService {
             .protocol()
             .as_str()
             .to_string();
-        self.with_job(job_id, |job| job.protocol = protocol);
-        // Cancellation may have arrived while this worker waited for another
-        // transfer to release the connection.
-        if self
-            .read_job(job_id, TransferJob::is_cancelled)
-            .unwrap_or(true)
-        {
-            return Err(ProtocolError::Cancelled);
-        }
-        let Some((direction, recursive)) =
-            self.read_job(job_id, |job| (job.direction, job.recursive))
-        else {
-            return Ok(());
-        };
+        // Keep a start notification even if a short job finishes before
+        // the next UI poll. Jobs still waiting on the session stay silent.
+        let (direction, recursive) = self
+            .with_job(job_id, |job| {
+                if job.is_cancelled() {
+                    return None;
+                }
+                job.protocol = protocol;
+                self.started.store(true, Ordering::Release);
+                Some((job.direction, job.recursive))
+            })
+            .flatten()
+            .ok_or(ProtocolError::Cancelled)?;
 
         match (direction, recursive) {
             (Direction::Download, false) => self.run_download(job_id, client),
@@ -522,13 +586,29 @@ impl TransferService {
         }
     }
 
+    /// Whether any job began since the UI last consumed start notifications.
+    pub fn take_started(&self) -> bool {
+        self.started.swap(false, Ordering::AcqRel)
+    }
+
+    /// File payload reported across all workers, independent of queue history.
+    pub fn payload_bytes(&self) -> u64 {
+        self.payload_bytes.load(Ordering::Relaxed)
+    }
+
     /// A progress callback that records bytes and honours cancellation.
     fn progress_reporter<'a>(
         &'a self,
         job_id: &'a str,
         base_bytes: u64,
     ) -> impl FnMut(u64, u64) -> Result<(), ProtocolError> + 'a {
+        // Each file reports cumulative bytes starting at zero, including
+        // resumed downloads. Never count the existing prefix or earlier files.
+        let mut previous = 0;
         move |transferred, total| {
+            self.payload_bytes
+                .fetch_add(transferred.saturating_sub(previous), Ordering::Relaxed);
+            previous = transferred;
             let cancelled = self
                 .with_job(job_id, |job| {
                     job.transferred_bytes = base_bytes + transferred;
@@ -625,7 +705,7 @@ impl TransferService {
         };
 
         let mut file = std::fs::File::open(&source)?;
-        let total = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let total = file.metadata()?.len();
         self.with_job(job_id, |job| {
             job.total_bytes = total;
             job.transferred_bytes = 0;
@@ -762,8 +842,10 @@ fn find_active_transfer(
     let session_id = Some(Arc::as_ptr(client) as usize);
     jobs.iter()
         .find(|job| {
-            matches!(job.status, Status::Pending | Status::InProgress)
-                && job.session_id == session_id
+            matches!(
+                job.status,
+                Status::Queued | Status::Pending | Status::InProgress
+            ) && job.session_id == session_id
                 && job.direction == direction
                 && job.source == source
                 && job.destination == destination
@@ -975,6 +1057,22 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn payload_counts_only_new_bytes_across_workers_and_files() {
+        let service = TransferService::new(1);
+        let a = TransferJob::new(Direction::Download, "/a", "/b");
+        let b = TransferJob::new(Direction::Upload, "/c", "/d");
+        service.restore_jobs(vec![a.clone(), b.clone()]);
+        let mut down = service.progress_reporter(&a.id, 1000);
+        let mut up = service.progress_reporter(&b.id, 0);
+        down(10, 20).unwrap();
+        up(4, 4).unwrap();
+        down(10, 20).unwrap();
+        down(20, 20).unwrap();
+        service.progress_reporter(&b.id, 4)(3, 3).unwrap();
+        assert_eq!(service.payload_bytes(), 27);
+    }
+
+    #[test]
     fn a_new_service_has_no_jobs() {
         let service = TransferService::new(2);
         assert!(service.jobs().is_empty());
@@ -991,6 +1089,7 @@ mod tests {
         let jobs = service.jobs();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].status, Status::Restored);
+        assert_eq!(service.active_count(), 0);
         assert_eq!(service.job(&job.id).unwrap().id, job.id);
     }
 
@@ -1215,6 +1314,55 @@ mod tests {
         );
         assert_eq!(service.job(&id).unwrap().status, Status::Cancelled);
         assert!(!path.exists());
+        assert!(!service.take_started());
+    }
+
+    #[test]
+    fn held_jobs_dispatch_once_only_on_the_original_session() {
+        let service = manual_service();
+        let client: SharedClient = Arc::new(Mutex::new(Box::new(FakeRemote::with_budget(0))));
+        let other: SharedClient = Arc::new(Mutex::new(Box::new(FakeRemote::with_budget(0))));
+        let add = |src: &str| {
+            service.submit_job(
+                client.clone(),
+                TransferJob::new(Direction::Upload, src, "/dest"),
+                true,
+            )
+        };
+        let id = add("file");
+        assert_eq!(add("file"), id);
+        let cancelled = add("cancel");
+        service.cancel(&cancelled);
+        assert!(service.remove_job(&add("remove")));
+        assert_eq!(service.active_count(), 0);
+        assert_eq!(service.start_queue(&other), 0);
+        assert!(service.receiver.lock().unwrap().try_recv().is_err());
+        assert_eq!(service.start_queue(&client), 1);
+        assert_eq!(service.start_queue(&client), 0);
+        assert_eq!(
+            service.receiver.lock().unwrap().try_recv().unwrap().job_id,
+            id
+        );
+        let detached = add("later");
+        service.detach_queue(&client);
+        assert_eq!(service.job(&detached).unwrap().status, Status::Restored);
+        assert_eq!(service.start_queue(&client), 0);
+    }
+
+    #[test]
+    fn a_fast_upload_reports_start_once_even_after_completion() {
+        let service = manual_service();
+        let client: SharedClient = Arc::new(Mutex::new(Box::new(FakeRemote::with_budget(0))));
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("empty");
+        std::fs::write(&path, []).unwrap();
+        let id = service.submit_upload(client, &path.to_string_lossy(), "/empty", 0, false, true);
+        assert!(!service.take_started());
+        let work = service.receiver.lock().unwrap().try_recv().unwrap();
+        service.run_job(work);
+        assert_eq!(service.job(&id).unwrap().status, Status::Complete);
+        assert!(service.take_started());
+        assert!(!service.take_started());
     }
 
     #[test]
@@ -1303,6 +1451,8 @@ mod tests {
             receiver: Arc::new(Mutex::new(receiver)),
             workers: Mutex::new(Vec::new()),
             on_change: Arc::new(Mutex::new(None)),
+            started: AtomicBool::new(false),
+            payload_bytes: AtomicU64::new(0),
             resume_enabled: Arc::new(AtomicBool::new(true)),
         })
     }

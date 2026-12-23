@@ -254,18 +254,23 @@ impl UpdateService {
 
 /// Hash a file and compare it against the expected digest.
 pub fn verify_checksum(path: &Path, expected: &ExpectedChecksum) -> std::io::Result<bool> {
-    let mut file = std::fs::File::open(path)?;
+    fn hash<D: Digest>(mut file: std::fs::File) -> std::io::Result<String> {
+        use std::io::Read;
+        let mut hasher = D::new();
+        let mut buffer = [0; 16384];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        Ok(hex(&hasher.finalize()))
+    }
+    let file = std::fs::File::open(path)?;
     let digest = match expected.algorithm {
-        ChecksumAlgorithm::Sha256 => {
-            let mut hasher = Sha256::new();
-            std::io::copy(&mut file, &mut hasher)?;
-            hex(&hasher.finalize())
-        }
-        ChecksumAlgorithm::Sha512 => {
-            let mut hasher = Sha512::new();
-            std::io::copy(&mut file, &mut hasher)?;
-            hex(&hasher.finalize())
-        }
+        ChecksumAlgorithm::Sha256 => hash::<Sha256>(file)?,
+        ChecksumAlgorithm::Sha512 => hash::<Sha512>(file)?,
     };
     Ok(digest.eq_ignore_ascii_case(&expected.digest))
 }

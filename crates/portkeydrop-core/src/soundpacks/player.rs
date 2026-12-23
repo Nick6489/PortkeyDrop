@@ -1,19 +1,18 @@
 //! Sound playback.
 //!
-//! Sounds are feedback, never a gate on anything: if the audio device is
-//! missing, busy, or the file will not decode, playback reports `false` and the
-//! app carries on. Nothing here blocks the caller — a transfer must not wait on
-//! a chime. The exception is [`wait_for_playback`], used on exit so the closing
-//! sound is not cut off when the process dies.
+//! Event requests from the UI are resolved and decoded by background workers.
+//! The low-level file functions are synchronous through mixer submission so
+//! callers such as sound pack preview can report a failure immediately.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rodio::buffer::SamplesBuffer;
 use rodio::source::Done;
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Source};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Source};
 
 /// Longest closing will wait for the exit sound before giving up.
 ///
@@ -25,28 +24,12 @@ use super::{resolve_sound, DEFAULT_PACK};
 
 /// The process-wide audio output.
 ///
-/// Held in a `OnceLock` because opening the device is expensive and some
-/// backends allow only one stream per process. Each sound is mixed in through
-/// the shared handle.
-struct AudioOutput {
-    // The stream must stay alive for the handle to work, even though nothing
-    // reads it directly.
-    _stream: OutputStream,
-    handle: OutputStreamHandle,
-}
-
-// `OutputStream` is not `Send` on every backend, so the whole output lives
-// behind a mutex and is only touched while holding it.
-unsafe impl Send for AudioOutput {}
-
-fn audio_output() -> Option<&'static Mutex<AudioOutput>> {
-    static OUTPUT: OnceLock<Option<Mutex<AudioOutput>>> = OnceLock::new();
+/// Keep the device open and mix all cues into the same stream.
+fn audio_output() -> Option<&'static MixerDeviceSink> {
+    static OUTPUT: OnceLock<Option<MixerDeviceSink>> = OnceLock::new();
     OUTPUT
-        .get_or_init(|| match OutputStream::try_default() {
-            Ok((stream, handle)) => Some(Mutex::new(AudioOutput {
-                _stream: stream,
-                handle,
-            })),
+        .get_or_init(|| match DeviceSinkBuilder::open_default_sink() {
+            Ok(sink) => Some(sink),
             Err(err) => {
                 log::info!("no audio output is available ({err}); sounds are disabled");
                 None
@@ -55,7 +38,7 @@ fn audio_output() -> Option<&'static Mutex<AudioOutput>> {
         .as_ref()
 }
 
-/// How many sounds are still playing.
+/// Outstanding event requests plus sources still playing.
 ///
 /// [`play_sound_file`] bumps this and hands the source to rodio wrapped in
 /// [`Done`], which drops it back to zero when the sound ends.
@@ -91,7 +74,7 @@ pub fn can_decode(path: &Path) -> bool {
 ///
 /// Returns `None` if the file will not open, will not decode, or holds no
 /// samples.
-fn decode_to_buffer(path: &Path, volume: f32) -> Option<SamplesBuffer<f32>> {
+fn decode_to_buffer(path: &Path, volume: f32) -> Option<SamplesBuffer> {
     let file = std::fs::File::open(path).ok()?;
     let decoder = match Decoder::new(std::io::BufReader::new(file)) {
         Ok(decoder) => decoder,
@@ -103,13 +86,7 @@ fn decode_to_buffer(path: &Path, volume: f32) -> Option<SamplesBuffer<f32>> {
 
     let channels = decoder.channels();
     let sample_rate = decoder.sample_rate();
-    if channels == 0 || sample_rate == 0 {
-        return None;
-    }
-    let samples: Vec<f32> = decoder
-        .convert_samples::<f32>()
-        .map(|sample| sample * volume)
-        .collect();
+    let samples: Vec<f32> = decoder.map(|sample| sample * volume).collect();
     if samples.is_empty() {
         return None;
     }
@@ -136,25 +113,10 @@ pub fn play_sound_file(path: &Path, volume: f32) -> bool {
         return false;
     };
 
-    // Count this sound as playing until rodio drains it. `Done` decrements the
-    // counter when the buffer ends; the manual paths below cover the cases
-    // where playback never starts.
+    // Done decrements the counter when the mixer drains the buffer.
     let playing = active_sounds().clone();
     playing.fetch_add(1, Ordering::SeqCst);
-    let source = Done::new(source, playing.clone());
-
-    let play_result = match output.lock() {
-        Ok(output) => output.handle.play_raw(source),
-        Err(_) => {
-            playing.fetch_sub(1, Ordering::SeqCst);
-            return false;
-        }
-    };
-    if let Err(err) = play_result {
-        log::warn!("could not start audio playback: {err}");
-        playing.fetch_sub(1, Ordering::SeqCst);
-        return false;
-    }
+    output.mixer().add(Done::new(source, playing));
     true
 }
 
@@ -209,17 +171,17 @@ where
     S: Source<Item = f32>,
 {
     #[inline]
-    fn current_frame_len(&self) -> Option<usize> {
-        self.inner.current_frame_len()
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
     }
 
     #[inline]
-    fn channels(&self) -> u16 {
+    fn channels(&self) -> rodio::ChannelCount {
         self.inner.channels()
     }
 
     #[inline]
-    fn sample_rate(&self) -> u32 {
+    fn sample_rate(&self) -> rodio::SampleRate {
         self.inner.sample_rate()
     }
 
@@ -256,13 +218,7 @@ pub fn play_looping_sound_file(path: &Path, volume: f32) -> Option<LoopHandle> {
         stop: Arc::clone(&stop),
     };
 
-    let Ok(output) = output.lock() else {
-        return None;
-    };
-    if let Err(err) = output.handle.play_raw(source) {
-        log::warn!("could not start looping audio playback: {err}");
-        return None;
-    }
+    output.mixer().add(source);
     Some(LoopHandle { stop })
 }
 
@@ -278,6 +234,133 @@ pub fn wait_for_playback(timeout: Duration) {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Keep one outstanding instance of each transfer cue. Queueing, completing,
+/// failing and cancelling are distinct, but a hundred simultaneous completions
+/// should neither mix a hundred copies nor leave a hundred-second backlog.
+#[derive(Default)]
+struct PendingTransfers(Mutex<HashSet<String>>);
+
+impl PendingTransfers {
+    fn reserve(&self, event: &str) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|mut events| events.insert(event.to_owned()))
+    }
+    fn finish(&self, event: &str) {
+        if let Ok(mut events) = self.0.lock() {
+            events.remove(event);
+        }
+    }
+}
+
+static TRANSFERS: OnceLock<PendingTransfers> = OnceLock::new();
+
+struct Cue {
+    player: SoundPlayer,
+    event: String,
+    stop: Option<Arc<AtomicBool>>,
+    transfer: bool,
+}
+
+impl Drop for Cue {
+    fn drop(&mut self) {
+        if self.transfer {
+            TRANSFERS.get_or_init(Default::default).finish(&self.event);
+        }
+        active_sounds().fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Cue {
+    fn submit(player: &SoundPlayer, event: &str, stop: Option<Arc<AtomicBool>>) {
+        static REGULAR: OnceLock<mpsc::SyncSender<Cue>> = OnceLock::new();
+        static SERIAL: OnceLock<mpsc::SyncSender<Cue>> = OnceLock::new();
+        let transfer = event.starts_with("transfer_");
+        if transfer && !TRANSFERS.get_or_init(Default::default).reserve(event) {
+            return;
+        }
+        // Count work before handing it off so an immediate exit cannot miss
+        // its chime. Drop balances failed submissions and decoding errors.
+        active_sounds().fetch_add(1, Ordering::SeqCst);
+        let cue = Self {
+            player: player.clone(),
+            event: event.to_owned(),
+            stop,
+            transfer,
+        };
+        let worker = if transfer { &SERIAL } else { &REGULAR };
+        let sender = worker.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Cue>(32);
+            let name = if transfer {
+                "transfer-cues"
+            } else {
+                "app-cues"
+            };
+            if let Err(err) = std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    for cue in rx {
+                        cue.play();
+                    }
+                })
+            {
+                log::warn!("Cannot start {name}: {err}");
+            }
+            tx
+        });
+        if sender.try_send(cue).is_err() {
+            log::debug!("Sound worker unavailable or busy");
+        }
+    }
+
+    fn play(&self) {
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        let Some((file, volume)) =
+            resolve_sound(&self.event, &self.player.pack, &self.player.soundpacks_dir)
+        else {
+            return;
+        };
+        if !self.transfer && self.stop.is_none() {
+            play_sound_file(&file, volume);
+            return;
+        }
+        if volume <= 0.0 {
+            return;
+        }
+        let Some(source) = decode_to_buffer(&file, volume.clamp(0.0, 1.0)) else {
+            return;
+        };
+        let Some(output) = audio_output() else { return };
+        if let Some(stop) = &self.stop {
+            output.mixer().add(StopFlag {
+                inner: source.repeat_infinite(),
+                stop: stop.clone(),
+            });
+        } else {
+            log::debug!("Playing transfer cue {}", self.event);
+            play_transfer(output.mixer(), source);
+        }
+    }
+}
+
+fn play_transfer(mixer: &rodio::mixer::Mixer, source: SamplesBuffer) {
+    // Wait only on this transfer source. Other cues can play, and
+    // dropping the waiting-loop handle stops it even during decode.
+    let done = Arc::new(AtomicUsize::new(1));
+    let limit = source.total_duration().unwrap_or_default() + Duration::from_secs(2);
+    let start = Instant::now();
+    mixer.add(Done::new(source, done.clone()));
+    while done.load(Ordering::Relaxed) != 0 && start.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -324,6 +407,23 @@ impl SoundPlayer {
         enabled && !muted.iter().any(|item| item == event)
     }
 
+    /// Queue an event without opening files or the output device on the caller.
+    pub fn queue_event(&self, event: &str, enabled: bool, muted: &[String]) {
+        if self.would_play(event, enabled, muted) {
+            Cue::submit(self, event, None);
+        }
+    }
+
+    /// The handle can cancel the loop before the worker even opens the file.
+    pub fn queue_loop(&self, event: &str, enabled: bool, muted: &[String]) -> Option<LoopHandle> {
+        if !self.would_play(event, enabled, muted) {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        Cue::submit(self, event, Some(stop.clone()));
+        Some(LoopHandle { stop })
+    }
+
     /// Play an event sound, returning whether playback started.
     pub fn play_event(&self, event: &str, enabled: bool, muted: &[String]) -> bool {
         if !self.would_play(event, enabled, muted) {
@@ -360,6 +460,53 @@ mod tests {
 
     fn player(dir: &TempDir) -> SoundPlayer {
         SoundPlayer::new(dir.path().to_path_buf(), "test")
+    }
+
+    #[test]
+    fn queued_and_completed_cues_reach_the_mixer_in_full_and_in_order() {
+        let dir = TempDir::new().unwrap();
+        let load = |event: &str| {
+            let sound = crate::soundpacks::BUILTIN_SOUNDS
+                .iter()
+                .find(|s| s.event == event)
+                .unwrap();
+            let path = dir.path().join("cue.ogg");
+            std::fs::write(&path, sound.bytes).unwrap();
+            decode_to_buffer(&path, 1.0).unwrap()
+        };
+        let queued = load("transfer_queued");
+        let complete = load("transfer_complete");
+        let (mixer, mut output) = rodio::mixer::mixer(queued.channels(), queued.sample_rate());
+        let expected = queued.clone().chain(complete.clone()).collect::<Vec<_>>();
+        let worker = std::thread::spawn(move || {
+            play_transfer(&mixer, queued);
+            play_transfer(&mixer, complete);
+        });
+        let mut samples = Vec::new();
+        while !worker.is_finished() {
+            if let Some(sample) = output.next() {
+                samples.push(sample);
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        worker.join().unwrap();
+        assert_eq!(samples.len(), expected.len());
+        assert!(
+            samples == expected,
+            "mixed transfer samples diverged from decoded cues"
+        );
+    }
+
+    #[test]
+    fn transfer_bursts_keep_distinct_outcomes_and_allow_later_repeats() {
+        let pending = PendingTransfers::default();
+        assert!(pending.reserve("transfer_queued"));
+        assert!(pending.reserve("transfer_complete"));
+        assert!(!pending.reserve("transfer_complete"));
+        assert!(pending.reserve("transfer_failed"));
+        pending.finish("transfer_complete");
+        assert!(pending.reserve("transfer_complete"));
     }
 
     #[test]
@@ -508,14 +655,20 @@ mod tests {
         std::fs::write(&path, stereo_wav(24_000)).unwrap();
 
         let buffer = decode_to_buffer(&path, 1.0).expect("stereo WAV should decode");
-        assert_eq!(buffer.channels(), 2, "channel count must survive decoding");
-        assert_eq!(buffer.sample_rate(), 48_000);
+        assert_eq!(
+            buffer.channels().get(),
+            2,
+            "channel count must survive decoding"
+        );
+        assert_eq!(buffer.sample_rate().get(), 48_000);
 
         let samples: Vec<f32> = buffer.collect();
         assert_eq!(samples.len(), 24_000 * 2, "every frame should be present");
         // Left and right must still differ - a mono fold would make them equal.
         let stereo_frames = samples
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .filter(|frame| (frame[0] - frame[1]).abs() > f32::EPSILON)
             .count();
         assert!(
@@ -564,7 +717,12 @@ mod tests {
     fn the_stop_flag_ends_the_source_when_set() {
         let stop = Arc::new(AtomicBool::new(false));
         let mut source = StopFlag {
-            inner: SamplesBuffer::new(1, 8000, vec![0.5f32; 100]).repeat_infinite(),
+            inner: SamplesBuffer::new(
+                1.try_into().unwrap(),
+                8000.try_into().unwrap(),
+                vec![0.5f32; 100],
+            )
+            .repeat_infinite(),
             stop: Arc::clone(&stop),
         };
         // The buffer repeats forever, so without the flag this never ends.
@@ -574,8 +732,8 @@ mod tests {
         assert_eq!(source.next(), None);
         // Reports its channel layout straight through, so playback is not
         // folded to mono.
-        assert_eq!(source.channels(), 1);
-        assert_eq!(source.sample_rate(), 8000);
+        assert_eq!(source.channels().get(), 1);
+        assert_eq!(source.sample_rate().get(), 8000);
     }
 
     #[test]

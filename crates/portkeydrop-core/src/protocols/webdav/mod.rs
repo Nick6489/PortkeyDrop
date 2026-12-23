@@ -25,6 +25,80 @@ pub use url_map::UrlMapper;
 /// Chunk size for streaming transfers.
 const TRANSFER_CHUNK: usize = 64 * 1024;
 
+/// Bridge a borrowed file and progress callback to reqwest's owned body.
+/// A zero-capacity channel lets HTTP pull one chunk at a time and bounds
+/// read-ahead even when the server is much slower than the local disk.
+struct UploadBody {
+    chunks: std::sync::mpsc::Receiver<Vec<u8>>,
+    current: std::io::Cursor<Vec<u8>>,
+}
+
+impl Read for UploadBody {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.current.position() == self.current.get_ref().len() as u64 {
+            let next = self.chunks.recv().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Upload interrupted")
+            })?;
+            self.current = std::io::Cursor::new(next);
+        }
+        self.current.read(buf)
+    }
+}
+
+fn send_upload(
+    builder: reqwest::blocking::RequestBuilder,
+    source: &mut dyn Read,
+    total: u64,
+    mut progress: Option<ProgressFn<'_>>,
+    url: &str,
+) -> Result<Response> {
+    if total == 0 {
+        return builder
+            .body(Vec::new())
+            .send()
+            .map_err(|err| map_transport_error(err, url));
+    }
+    let (tx, chunks) = std::sync::mpsc::sync_channel(0);
+    let body = UploadBody {
+        chunks,
+        current: std::io::Cursor::default(),
+    };
+    std::thread::scope(move |scope| {
+        let request = scope.spawn(move || {
+            builder
+                .body(reqwest::blocking::Body::sized(body, total))
+                .send()
+        });
+        let mut sent = 0;
+        while sent < total {
+            let mut chunk = vec![0; (total - sent).min(TRANSFER_CHUNK as u64) as usize];
+            source.read_exact(&mut chunk)?;
+            let count = chunk.len() as u64;
+            if tx.send(chunk).is_err() {
+                break;
+            }
+            sent += count;
+            if let Some(report) = progress.as_deref_mut() {
+                report(sent, total)?;
+            }
+        }
+        drop(tx);
+        let response = request
+            .join()
+            .map_err(|_| std::io::Error::other("WebDAV upload worker failed"))?
+            .map_err(|err| map_transport_error(err, url))?;
+        if response.status().is_success() && sent != total {
+            return Err(ProtocolError::Verification(
+                "Server closed the upload early".into(),
+            ));
+        }
+        Ok(response)
+    })
+}
+
 /// The body sent with `PROPFIND`, asking only for what the file panes show.
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:">
@@ -325,36 +399,16 @@ impl TransferClient for WebdavClient {
         source: &mut dyn Read,
         total_bytes: u64,
         remote_path: &str,
-        mut progress: Option<ProgressFn<'_>>,
+        progress: Option<ProgressFn<'_>>,
     ) -> Result<()> {
         let target = path::resolve(&self.cwd, remote_path);
         let url = self.mapper()?.to_url(&target);
 
-        // reqwest's blocking body cannot report progress mid-stream, so the
-        // content is staged and progress is reported as it is read.
-        let mut body = Vec::with_capacity(total_bytes as usize);
-        let mut buffer = vec![0u8; TRANSFER_CHUNK];
-        let mut staged = 0u64;
-        loop {
-            let read = source.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            body.extend_from_slice(&buffer[..read]);
-            staged += read as u64;
-            if let Some(report) = progress.as_deref_mut() {
-                report(staged, total_bytes)?;
-            }
-        }
-
-        let client = self.client()?;
-        let mut builder = client.put(&url).body(body);
+        let mut builder = self.client()?.put(&url);
         if !self.info.username.is_empty() {
             builder = builder.basic_auth(&self.info.username, Some(&self.info.password));
         }
-        let response = builder
-            .send()
-            .map_err(|err| map_transport_error(err, &url))?;
+        let response = send_upload(builder, source, total_bytes, progress, &url)?;
         let status = response.status();
         if !status.is_success() {
             return Err(map_status(status, &target));
@@ -364,10 +418,9 @@ impl TransferClient for WebdavClient {
         // reported as a successful upload.
         let entries = self.propfind(&target, "0")?;
         match entries.first() {
-            Some(entry) if entry.content_length == staged => Ok(()),
-            Some(entry) if entry.content_length == 0 && staged == 0 => Ok(()),
+            Some(entry) if entry.content_length == total_bytes => Ok(()),
             Some(entry) => Err(ProtocolError::Verification(format!(
-                "Remote upload verification failed for {target}: expected {staged} bytes, got {}.",
+                "Remote upload verification failed for {target}: expected {total_bytes} bytes, got {}.",
                 entry.content_length
             ))),
             None => Err(ProtocolError::Verification(format!(
@@ -461,6 +514,58 @@ mod tests {
             password: "hunter2".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn streaming_put_reports_each_chunk_and_preserves_content() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/sample", listener.local_addr().unwrap());
+        let body = vec![42u8; TRANSFER_CHUNK * 2 + 17];
+        let total = body.len() as u64;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut input = BufReader::new(&stream);
+            let mut header = String::new();
+            while !header.ends_with("\r\n\r\n") {
+                assert!(input.read_line(&mut header).unwrap() > 0);
+            }
+            assert!(header
+                .to_lowercase()
+                .contains(&format!("content-length: {total}")));
+            let mut received = vec![0; total as usize];
+            input.read_exact(&mut received).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            received
+        });
+        let mut counts = vec![];
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let response = send_upload(
+            client.put(&url),
+            &mut body.as_slice(),
+            total,
+            Some(&mut |n, t| {
+                assert_eq!(t, total);
+                counts.push(n);
+                Ok(())
+            }),
+            &url,
+        )
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(server.join().unwrap(), body);
+        assert_eq!(counts, [TRANSFER_CHUNK as u64, total - 17, total]);
     }
 
     #[test]

@@ -37,7 +37,7 @@ const CHANNEL_CHOICES: [(&str, &str); 2] =
 
 /// Protocols offered as the default for new connections.
 ///
-/// The stored values are the wire names the quick connect bar uses, so the
+/// The stored values are the wire names Quick Connect uses, so the
 /// picker and the bar always agree about what "sftp" means.
 const PROTOCOL_CHOICES: [(&str, &str); 4] = [
     ("sftp", "SFTP, file transfer over SSH"),
@@ -109,21 +109,15 @@ pub fn show(frame: &MainFrame) {
     let application = build_application_page(&notebook, &settings);
     notebook.add_page(&application.panel, "&Application", false, None);
 
+    let keyboard = build_keyboard_page(&notebook, &settings, &dialog);
+    notebook.add_page(&keyboard.panel, "&Keyboard", false, None);
+
     outer.add(&notebook, 1, SizerFlag::Expand | SizerFlag::All, 8);
 
-    let buttons = BoxSizer::builder(Orientation::Horizontal).build();
-    let ok = Button::builder(&dialog)
-        .with_id(ID_OK)
-        .with_label("&Save")
-        .build();
-    let cancel = Button::builder(&dialog)
-        .with_id(ID_CANCEL)
-        .with_label("&Cancel")
-        .build();
-    ok.set_default();
-    buttons.add(&ok, 0, SizerFlag::All, 4);
-    buttons.add(&cancel, 0, SizerFlag::All, 4);
-    outer.add_sizer(&buttons, 0, SizerFlag::AlignRight | SizerFlag::All, 8);
+    let (ok, cancel) = wx_utils::build_ok_cancel_buttons(&dialog, "&Save");
+    ok.set_name("Save");
+    cancel.set_name("Cancel");
+    wx_utils::add_ok_cancel_footer(outer, ok, cancel);
 
     dialog.set_sizer(outer, true);
 
@@ -135,6 +129,8 @@ pub fn show(frame: &MainFrame) {
         speech.apply(&mut updated);
         audio.apply(&mut updated);
         application.apply(&mut updated);
+        keyboard.apply(&mut updated);
+        let keyboard_changed = updated.keyboard != settings.keyboard;
 
         let workers_changed =
             updated.transfer.concurrent_transfers != settings.transfer.concurrent_transfers;
@@ -150,6 +146,9 @@ pub fn show(frame: &MainFrame) {
                 let count = state.settings.transfer.concurrent_transfers;
                 state.transfers.set_worker_count(count);
             }
+        }
+        if keyboard_changed {
+            frame.refresh_keyboard();
         }
         frame.refresh_display_settings();
         frame.apply_connection_defaults(&connection_before, &connection_after);
@@ -223,6 +222,58 @@ fn choice_value(choice: &Choice, entries: &[(&str, &str)]) -> String {
         .get(index)
         .map(|(value, _)| value.to_string())
         .unwrap_or_else(|| entries[0].0.to_string())
+}
+
+fn build_keyboard_page(notebook: &Notebook, settings: &Settings, owner: &Dialog) -> Page {
+    use portkeydrop_core::shortcuts::Profile;
+    use std::cell::RefCell;
+
+    let panel = Panel::builder(notebook).build();
+    let form = wx_utils::form::Form::new(panel);
+    let profile = form.labeled("&Profile:", |parent| Choice::builder(parent).build());
+    profile.set_name("Keyboard profile");
+    for option in [Profile::PortkeyDrop, Profile::FlashFxp] {
+        profile.append(option.name());
+    }
+    profile.set_selection(u32::from(settings.keyboard.profile == Profile::FlashFxp));
+    let selected = move || {
+        if profile.get_selection() == Some(1) {
+            Profile::FlashFxp
+        } else {
+            Profile::PortkeyDrop
+        }
+    };
+    let customize = form.add(|parent| {
+        Button::builder(parent)
+            .with_label("&Customize shortcuts...")
+            .build()
+    });
+    customize.set_name("Customize shortcuts");
+    form.add(|parent| {
+        StaticText::builder(parent)
+            .with_label("Each profile keeps its own changes. Save Settings to apply them.")
+            .build()
+    });
+    panel.set_sizer(form.sizer(), true);
+
+    let draft = Rc::new(RefCell::new(settings.keyboard.clone()));
+    let editor = Rc::clone(&draft);
+    let owner = *owner;
+    customize.on_click(move |_| {
+        let mut initial = editor.borrow().clone();
+        initial.profile = selected();
+        if let Some(result) = crate::ui::keyboard::edit(&owner, initial) {
+            *editor.borrow_mut() = result;
+        }
+        customize.set_focus();
+    });
+    Page {
+        panel,
+        apply: Box::new(move |settings| {
+            settings.keyboard = draft.borrow().clone();
+            settings.keyboard.profile = selected();
+        }),
+    }
 }
 
 fn build_transfers_page(notebook: &Notebook, settings: &Settings) -> Page {

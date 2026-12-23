@@ -25,8 +25,9 @@ fn offered(host: &str, port: u16) -> Option<(String, String)> {
 
         async fn check_server_key(
             &mut self,
-            key: &russh::keys::PublicKey,
+            key: &russh::keys::PublicKeyOrCertificate,
         ) -> Result<bool, Self::Error> {
+            let key = key.public_key();
             *self.0.lock().unwrap() = Some((
                 key.algorithm().as_str().to_string(),
                 base64::engine::general_purpose::STANDARD

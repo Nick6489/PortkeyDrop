@@ -479,7 +479,6 @@ pub fn show(frame: &MainFrame) {
             // Save before connecting, so the site survives even if the
             // connection does not.
             save_sites(&frame, &sites.borrow());
-            frame.quick_connect.fill_from_site(&site);
             let mut info = site.to_connection_info();
             info.host_key_policy = portkeydrop_core::protocols::HostKeyPolicy::from_setting(
                 &frame.state.borrow().settings.connection.verify_host_keys,

@@ -40,10 +40,8 @@ pub struct AppState {
     /// is running on the developer's machine, so without this the suite talks
     /// over NVDA and plays the startup sound on every run.
     audible: bool,
-    /// Progress last announced per job, so each band is announced once.
-    pub announced_progress: std::collections::HashMap<String, u8>,
-    /// Whether the exit sound has already played, so it plays once.
-    pub exit_sound_played: bool,
+    /// Last announced percentage, or None once the outcome has been announced.
+    pub announced_progress: std::collections::HashMap<String, Option<u8>>,
 }
 
 impl AppState {
@@ -101,7 +99,6 @@ impl AppState {
             remote_home: "/".to_string(),
             last_failed_transfer: None,
             announced_progress: std::collections::HashMap::new(),
-            exit_sound_played: false,
         }
     }
 
@@ -139,6 +136,7 @@ impl AppState {
     /// Even an idle session can block while FTP QUIT or SSH shutdown runs.
     pub fn clear_client(&mut self) {
         if let Some(client) = self.client.take() {
+            self.transfers.detach_queue(&client);
             std::thread::spawn(move || {
                 if let Ok(mut client) = client.lock() {
                     client.disconnect();
@@ -154,7 +152,7 @@ impl AppState {
         if !self.audible {
             return;
         }
-        self.sounds.play_event(
+        self.sounds.queue_event(
             event,
             self.settings.audio.sound_enabled,
             &self.settings.audio.muted_sound_events,
@@ -170,7 +168,7 @@ impl AppState {
         if !self.audible || self.waiting_sound.is_some() {
             return;
         }
-        self.waiting_sound = self.sounds.play_event_looping(
+        self.waiting_sound = self.sounds.queue_loop(
             "connect_waiting",
             self.settings.audio.sound_enabled,
             &self.settings.audio.muted_sound_events,

@@ -300,6 +300,8 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(deserialize_with = "crate::shortcuts::Keyboard::deserialize")]
+    pub keyboard: crate::shortcuts::Keyboard,
     pub transfer: TransferSettings,
     pub display: DisplaySettings,
     pub connection: ConnectionDefaults,

@@ -48,7 +48,7 @@ jobs:
       # Empty for a release build; the version number identifies those.
       nightly_date: ${{ steps.check.outputs.nightly_date }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ (github.event_name == 'schedule' && 'dev') || github.ref }}
           fetch-depth: 0
@@ -121,7 +121,7 @@ jobs:
       # before them -- and offers the build already installed.
       PORTKEYDROP_NIGHTLY_DATE: ${{ needs.prepare.outputs.nightly_date }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ (github.event_name == 'schedule' && 'dev') || github.ref }}
           fetch-depth: 0
@@ -156,6 +156,10 @@ jobs:
           $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $dumpbin) { throw 'dumpbin was not found' }
+          $info = (Get-Item target/release/portkeydrop.exe).VersionInfo
+          if ($info.FileDescription -ne 'Portkey Drop' -or $info.ProductName -ne 'Portkey Drop' -or
+              $info.OriginalFilename -ne 'portkeydrop.exe' -or $info.FileVersion -ne '${{ needs.prepare.outputs.version }}' -or
+              $info.ProductVersion -ne '${{ needs.prepare.outputs.version }}') { throw 'Executable version metadata does not match the release' }
           $dependencies = & $dumpbin.FullName /DEPENDENTS target/release/portkeydrop.exe
           if ($LASTEXITCODE -ne 0) { throw 'Could not inspect executable dependencies' }
           if ($dependencies -match '(?i)\bprism[^\s]*\.dll\b') { throw 'Portable executable depends on an external Prism DLL' }
@@ -247,7 +251,7 @@ jobs:
       PORTKEYDROP_NIGHTLY_DATE: ${{ needs.prepare.outputs.nightly_date }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ (github.event_name == 'schedule' && 'dev') || github.ref }}
           fetch-depth: 0
@@ -351,7 +355,7 @@ jobs:
       PORTKEYDROP_NIGHTLY_DATE: ${{ needs.prepare.outputs.nightly_date }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ (github.event_name == 'schedule' && 'dev') || github.ref }}
           fetch-depth: 0
@@ -457,12 +461,12 @@ jobs:
     if: always() && needs.prepare.outputs.should_build == 'true' && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success' || needs.build-linux.result == 'success')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ (github.event_name == 'schedule' && 'dev') || github.ref }}
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -515,12 +519,22 @@ jobs:
           echo "Staged for release:"
           ls -la assets
 
-          # Generate checksums
-          cd assets && sha256sum * > checksums.txt 2>/dev/null || true
+          # Both update channels require the installer, portable ZIP and DMG.
+          # A partial release can make older clients offer the wrong platform.
+          test -f assets/PortkeyDrop-*-windows-setup.exe
+          test -f assets/PortkeyDrop-*-windows-portable.zip
+          test -f assets/PortkeyDrop-*-macOS.dmg
+          cd assets
+          sha256sum * > checksums.txt
+          sha256sum --check checksums.txt
 
-          # Generate release notes from curated CHANGELOG.md entries.
+          # A manual nightly built from the stable commit shares its notes.
+          # The release entries have already moved out of Unreleased.
           cd ..
-          if [ "$IS_NIGHTLY" = "true" ]; then
+          if [[ "$IS_NIGHTLY" == "true" && "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]] &&
+             [[ "$(git rev-list -n 1 "v$VERSION" 2>/dev/null || true)" == "$(git rev-parse HEAD)" ]]; then
+            python scripts/changelog_tools.py notes --kind stable --version "v$VERSION" --output notes.md
+          elif [ "$IS_NIGHTLY" = "true" ]; then
             LAST_TAG=$(git tag --list "nightly-*" --sort=-version:refname | head -1)
             if [ -n "$LAST_TAG" ]; then
               gh release view "$LAST_TAG" --json body -q .body > previous-notes.md || true

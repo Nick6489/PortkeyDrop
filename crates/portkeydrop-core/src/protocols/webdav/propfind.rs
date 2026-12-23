@@ -36,21 +36,20 @@ pub enum ParseError {
 /// a server returning extra properties still works.
 pub fn parse_multistatus(xml: &str) -> Result<Vec<PropfindEntry>, ParseError> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut entries: Vec<PropfindEntry> = Vec::new();
     let mut current: Option<PropfindEntry> = None;
     // Which text-bearing element we are inside, by local name.
+    let mut content = String::new();
     let mut field: Option<String> = None;
     // `resourcetype` contains `<collection/>` as a child rather than text.
     let mut in_resource_type = false;
     // Open-element depth. A truncated response reaches EOF with this above
     // zero; treating that as a complete listing would silently drop files.
     let mut depth = 0usize;
-    let mut buffer = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buffer)? {
+        match reader.read_event()? {
             Event::Start(element) => {
                 depth += 1;
                 let name = local_name(element.name().as_ref());
@@ -58,7 +57,10 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<PropfindEntry>, ParseError> {
                     "response" => current = Some(PropfindEntry::default()),
                     "resourcetype" => in_resource_type = true,
                     "href" | "displayname" | "getcontentlength" | "getlastmodified"
-                    | "getcontenttype" => field = Some(name),
+                    | "getcontenttype" => {
+                        content.clear();
+                        field = Some(name);
+                    }
                     _ => {}
                 }
             }
@@ -71,19 +73,10 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<PropfindEntry>, ParseError> {
                     }
                 }
             }
-            Event::Text(text) => {
-                let (Some(name), Some(entry)) = (field.as_deref(), current.as_mut()) else {
-                    continue;
-                };
-                let value = text.unescape()?.trim().to_string();
-                match name {
-                    "href" => entry.href = value,
-                    "displayname" if !value.is_empty() => entry.display_name = Some(value),
-                    "getcontentlength" => entry.content_length = value.parse().unwrap_or(0),
-                    "getlastmodified" => entry.last_modified = parse_http_date(&value),
-                    "getcontenttype" if !value.is_empty() => entry.content_type = Some(value),
-                    _ => {}
-                }
+            event @ (Event::Text(_) | Event::GeneralRef(_) | Event::CData(_))
+                if field.is_some() =>
+            {
+                crate::append_xml_text(&mut content, &event)?;
             }
             Event::End(element) => {
                 depth = depth.saturating_sub(1);
@@ -101,6 +94,19 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<PropfindEntry>, ParseError> {
                 }
                 if field.as_deref() == Some(name.as_str()) {
                     field = None;
+                    if let Some(entry) = current.as_mut() {
+                        let value = content.trim().to_string();
+                        match name.as_str() {
+                            "href" => entry.href = value,
+                            "displayname" if !value.is_empty() => entry.display_name = Some(value),
+                            "getcontentlength" => entry.content_length = value.parse().unwrap_or(0),
+                            "getlastmodified" => entry.last_modified = parse_http_date(&value),
+                            "getcontenttype" if !value.is_empty() => {
+                                entry.content_type = Some(value)
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             Event::Eof => {
@@ -111,7 +117,6 @@ pub fn parse_multistatus(xml: &str) -> Result<Vec<PropfindEntry>, ParseError> {
             }
             _ => {}
         }
-        buffer.clear();
     }
 
     // Some servers omit `<collection/>` but mark directories with a trailing
@@ -137,9 +142,8 @@ fn looks_like_collection(entry: &PropfindEntry) -> bool {
 }
 
 /// Strip any namespace prefix, lowercasing the local name.
-fn local_name(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let local = text.rsplit(':').next().unwrap_or(&text);
+fn local_name(text: &str) -> String {
+    let local = text.rsplit(':').next().unwrap_or(text);
     local.to_ascii_lowercase()
 }
 
@@ -296,6 +300,7 @@ mod tests {
             </prop></propstat></response>
         </multistatus>"#;
         let entries = parse_multistatus(xml).unwrap();
+        assert_eq!(entries[0].href, "/dav/a%20&%20b.txt");
         assert_eq!(entries[0].display_name.as_deref(), Some("a & b.txt"));
     }
 

@@ -131,24 +131,16 @@ pub fn file_row_text(file: &RemoteFile, style: DateStyle) -> String {
     parts.join(", ")
 }
 
-/// The columns the transfer queue shows.
-pub const QUEUE_COLUMNS: [(&str, i32); 5] = [
-    ("File", 200),
-    ("Direction", 90),
-    ("Status", 120),
-    ("Progress", 90),
-    ("Detail", 160),
-];
-
-/// The cell values for one queue row.
-pub fn queue_row(job: &TransferJob) -> [String; 5] {
-    [
+/// A queue row doubles as the spoken summary requested with Space.
+pub fn queue_row(job: &TransferJob) -> String {
+    format!(
+        "{}, {}, {}, {}%, {}",
         job.display_name(),
-        job.direction.label().to_string(),
+        job.direction.label(),
         queue_status_text(job),
-        format!("{}%", job.progress),
-        portkeydrop_core::transfer::format_transfer_detail(job),
-    ]
+        job.progress,
+        portkeydrop_core::transfer::format_transfer_detail(job)
+    )
 }
 
 /// The Status column text, including the failure reason when there is one.
@@ -363,13 +355,11 @@ mod tests {
     }
 
     #[test]
-    fn a_queue_row_fills_every_column() {
-        let row = queue_row(&job(Status::InProgress));
-        assert_eq!(row[0], "notes.txt");
-        assert_eq!(row[1], "Download");
-        assert_eq!(row[2], "in progress");
-        assert_eq!(row[3], "50%");
-        assert_eq!(row[4], "1.0 KB of 2.0 KB");
+    fn a_queue_row_includes_progress_and_direction() {
+        assert_eq!(
+            queue_row(&job(Status::InProgress)),
+            "notes.txt, Download, in progress, 50%, 1.0 KB of 2.0 KB"
+        );
     }
 
     #[test]

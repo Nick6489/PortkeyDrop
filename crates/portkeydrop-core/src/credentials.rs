@@ -70,12 +70,12 @@ pub fn machine_node() -> String {
             }
         }
     }
-    whoami::fallible::hostname().unwrap_or_else(|_| "unknown".to_string())
+    whoami::hostname().unwrap_or_else(|_| "unknown".to_string())
 }
 
 /// The current user's login name.
 pub fn machine_username() -> String {
-    whoami::fallible::username().unwrap_or_else(|_| "unknown".to_string())
+    whoami::username().unwrap_or_else(|_| "unknown".to_string())
 }
 
 /// Derive the Fernet key for the vault from a seed.
@@ -216,7 +216,17 @@ fn windows_target(site_id: &str) -> String {
 fn keyring_entry(site_id: &str) -> keyring::Result<keyring::Entry> {
     #[cfg(windows)]
     {
-        keyring::Entry::new_with_target(&windows_target(site_id), KEYRING_SERVICE, site_id)
+        // Initialize keyring's native store before using its lower-level API.
+        if keyring::Entry::store_status().is_err() {
+            return Err(keyring::Error::NoDefaultStore);
+        }
+        let target = windows_target(site_id);
+        let inner = keyring_core::Entry::new_with_modifiers(
+            KEYRING_SERVICE,
+            site_id,
+            &std::collections::HashMap::from([("target", target.as_str())]),
+        )?;
+        Ok(keyring::Entry { inner })
     }
     #[cfg(not(windows))]
     {

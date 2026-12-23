@@ -79,8 +79,9 @@ impl client::Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
+        let server_public_key = server_public_key.public_key();
         let algorithm = server_public_key.algorithm().as_str().to_string();
         let blob = base64::engine::general_purpose::STANDARD
             .encode(server_public_key.to_bytes().unwrap_or_default());
@@ -216,12 +217,11 @@ impl SftpClient {
         // firewalls and by servers running a `ClientAliveInterval`, and the
         // user only finds out when their next command fails.
         let keepalive = (self.info.keepalive > 0).then(|| Duration::from_secs(self.info.keepalive));
-        let config = Arc::new(client::Config {
-            inactivity_timeout: Some(Duration::from_secs(3600)),
-            keepalive_interval: keepalive,
-            keepalive_max: 3,
-            ..Default::default()
-        });
+        let mut config = client::Config::default();
+        config.inactivity_timeout = Some(Duration::from_secs(3600));
+        config.keepalive_interval = keepalive;
+        config.keepalive_max = 3;
+        let config = Arc::new(config);
         let endpoint = (self.info.host.clone(), self.info.effective_port());
         let timeout = Duration::from_secs(self.info.timeout.max(1));
 
@@ -301,7 +301,9 @@ async fn authenticate(
     agent_notice: Option<AgentAuthNotice>,
 ) -> Result<(Handle<ClientHandler>, Arc<SftpSession>, String)> {
     let username = if info.username.is_empty() {
-        whoami::username()
+        whoami::username().map_err(|err| {
+            ProtocolError::Connection(format!("Cannot determine local username: {err}"))
+        })?
     } else {
         info.username.clone()
     };

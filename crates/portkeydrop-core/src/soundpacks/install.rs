@@ -79,7 +79,7 @@ pub fn extract_safely<R: Read + Seek>(
     // leaves nothing behind.
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         if !is_safe_archive_name(&name) {
             return Err(InstallError::UnsafeEntry(name));
         }
@@ -87,7 +87,7 @@ pub fn extract_safely<R: Read + Seek>(
 
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let name = entry.name().replace('\\', "/");
+        let name = entry.name()?.replace('\\', "/");
         let target = destination.join(&name);
 
         if entry.is_dir() {
