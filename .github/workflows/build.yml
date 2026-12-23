@@ -241,7 +241,9 @@ jobs:
     name: macOS
     needs: prepare
     if: needs.prepare.outputs.should_build == 'true'
-    runs-on: macos-latest
+    # Hosted ARM runners have been timing out in the queue. The Intel host
+    # still builds and verifies both slices of the universal app below.
+    runs-on: macos-15-intel
     env:
       # Keep Rust and Prism's C++ objects on the same deployment target.
       MACOSX_DEPLOYMENT_TARGET: '11.0'
